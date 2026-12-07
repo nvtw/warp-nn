@@ -604,7 +604,8 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
 
             if self.dtype != wp.bfloat16:
                 raise ValueError("Qwen4 DFlash requires a BF16 activation checkpoint")
-            self.dflash = DFlash2Draft(self, dflash_path)
+            # Short verification keeps the target cost below a full draft block.
+            self.dflash = DFlash2Draft(self, dflash_path, verification_rows=4)
         if self.use_mtp:
             self._mtp_index = len(layer_types)
             self._mtp_decode_plan = _Qwen4Plan(self, 1, mtp=True)
@@ -706,8 +707,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         if self.dflash is None or not self.sequence_length:
             raise RuntimeError("Qwen4 DFlash requires an initialized draft and prompt")
         base = self.sequence_length
-        # Short verification keeps the target cost below a full draft block.
-        rows = 4
+        rows = self.dflash.verification_rows
         if self.dflash.sequence_length != base:
             raise RuntimeError(
                 "Qwen4 DFlash and target sequence states are out of sync"
@@ -717,7 +717,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
                 "Qwen4 DFlash verification exceeds the cache or vocabulary"
             )
         plan = self._verification_plan(rows)
-        drafts = self.dflash.propose(int(token_id))[: rows - 1]
+        drafts = self.dflash.propose(int(token_id))
         inputs = [int(token_id), *drafts]
         logits = self._verify_rows(plan, inputs)
         accepted, correction = self._verify_drafts(logits, drafts, sample)

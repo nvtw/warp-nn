@@ -271,6 +271,7 @@ class _ProposalPlan(_Plan):
     def __init__(self, draft):
         super().__init__(draft, draft.block_size)
         rows, width = self.rows, draft.hidden_size
+        proposals = draft.verification_rows - 1
         self.input_ids = wp.empty((1, rows), dtype=wp.int64, device=self.device)
         self.position_ids = wp.empty((3, rows), dtype=wp.int64, device=self.device)
         self.embedding = wp.empty(
@@ -281,9 +282,10 @@ class _ProposalPlan(_Plan):
         self.layers = []
         for index in range(draft.num_layers):
             self._build_layer(index)
-        self.rms("output", self.hidden, "norm.weight")
-        self.output = self.tensors["output"].reshape((1, rows, width))
-        self.register("candidate.hidden", self.tensors["output"][1:])
+        # Attention still uses the entire trained block. The head scores only
+        # the prefix the target will verify.
+        self.register("candidate.input", self.tensors[self.hidden][1 : proposals + 1])
+        self.rms("candidate.hidden", "candidate.input", "norm.weight")
         self.linear("candidate.logits", "candidate.hidden", "lm_head.weight")
         self.linear(
             "candidate.projected",
@@ -291,7 +293,7 @@ class _ProposalPlan(_Plan):
             "candidate_selector.hidden_projection.weight",
         )
         self.logits = self.tensors["candidate.logits"].reshape(
-            (rows - 1, 1, draft.vocabulary)
+            (proposals, 1, draft.vocabulary)
         )
         self.top_k = 16
         self.top_k_kernels = _get_top_k_kernels(512, self.top_k, self.dtype)
@@ -304,18 +306,18 @@ class _ProposalPlan(_Plan):
                 wp.empty(merges * self.top_k, dtype=wp.float32, device=self.device),
                 wp.empty(merges * self.top_k, dtype=wp.int32, device=self.device),
             )
-            for _ in range(rows - 1)
+            for _ in range(proposals)
         ]
         self.candidate_values = wp.empty(
-            (rows - 1, self.top_k), dtype=wp.float32, device=self.device
+            (proposals, self.top_k), dtype=wp.float32, device=self.device
         )
         self.candidate_tokens = wp.empty(
-            (rows - 1, self.top_k), dtype=wp.int32, device=self.device
+            (proposals, self.top_k), dtype=wp.int32, device=self.device
         )
         self.candidate_scores = wp.empty(
             self.top_k, dtype=wp.float32, device=self.device
         )
-        self.path = wp.empty(rows - 1, dtype=wp.int32, device=self.device)
+        self.path = wp.empty(proposals, dtype=wp.int32, device=self.device)
 
     def _build_layer(self, index):
         prefix = f"layers.{index}."
@@ -584,7 +586,7 @@ class _ProposalPlan(_Plan):
                 ],
                 device=self.device,
             )
-        self.execute_op("output")
+        self.execute_op("candidate.hidden")
         self.execute_op("candidate.logits")
         self.execute_op("candidate.projected")
         for row, state in enumerate(self.top_k_states):
@@ -631,7 +633,7 @@ class _ProposalPlan(_Plan):
                 count=self.top_k,
             )
         projected = self.tensors["candidate.projected"]
-        for position in range(self.rows - 1):
+        for position in range(self.path.size):
             wp.launch(
                 _candidate_scores_kernel,
                 dim=self.top_k,
@@ -684,7 +686,9 @@ def dflash_target_layers(path: Path, layer_count: int) -> tuple[int, ...]:
 class DFlash2Draft:
     """DFlash2 backbone sharing Qwen embeddings, LM head, and CUDA stream."""
 
-    def __init__(self, target, path: str | Path):
+    def __init__(
+        self, target, path: str | Path, *, verification_rows: int | None = None
+    ):
         self.target = target
         self.device = target.device
         path = Path(path)
@@ -697,6 +701,9 @@ class DFlash2Draft:
         self.head_size = int(config["head_dim"])
         self.num_layers = int(config["num_hidden_layers"])
         self.block_size = int(draft["block_size"])
+        self.verification_rows = (
+            self.block_size if verification_rows is None else verification_rows
+        )
         self.mask_token = int(draft["mask_token_id"])
         self.group_size = int(draft["conv_group_size"])
         self.vocabulary = int(config["vocab_size"])
@@ -715,6 +722,7 @@ class DFlash2Draft:
             or self.query_heads < 1
             or self.kv_heads < 1
             or self.query_heads % self.kv_heads
+            or not 2 <= self.verification_rows <= self.block_size
         ):
             raise ValueError("Unsupported DFlash2 checkpoint geometry")
         checkpoint = (path / "model.safetensors").resolve()

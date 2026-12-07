@@ -468,8 +468,9 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
     class Draft:
         block_size = 4
 
-        def __init__(self, target, _path):
+        def __init__(self, target, _path, *, verification_rows):
             self.width = target.hidden_size
+            self.verification_rows = verification_rows
 
         def reset(self):
             self.sequence_length = 0
