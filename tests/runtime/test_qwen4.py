@@ -7,9 +7,42 @@ import warp as wp
 
 from tests.utilities import write_safetensors
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
+from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
 from warp_nn.runtime.qwen.gated_residual import Qwen4GatedResidual
 from warp_nn.runtime.qwen.ngram import QwenNGramEmbedding, QwenNGramIndex
 from warp_nn.runtime.qwen.per_layer_embedding import Qwen4PerLayerEmbedding
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_qwen4_delta_norm_uses_sigmoid_output_gate():
+    source = np.array([[1.0, -2.0, 3.0], [-1.0, 1.0, -2.0]], dtype=np.float16)
+    logits = np.array([[-2.0, 0.0, 1.0], [1.0, -1.0, 0.0]], dtype=np.float16)
+    scale = np.array([[1.5, 0.7, 1.1]], dtype=np.float16)
+    source_f32 = source.astype(np.float32)
+    normalized = source_f32 / np.sqrt(
+        np.mean(source_f32**2, axis=-1, keepdims=True) + 1e-6
+    )
+    expected = (normalized.astype(np.float16) * scale) / (
+        1.0 + np.exp(-logits.astype(np.float32))
+    )
+
+    device = "cuda:0"
+    block_dim, kernel = _get_gated_rms_norm_kernel(
+        source.shape[-1], wp.float16, gate_activation="sigmoid"
+    )
+    output = wp.empty(source.shape, dtype=wp.float16, device=device)
+    wp.launch_tiled(
+        kernel,
+        dim=source.shape[0],
+        inputs=[
+            *(wp.array(x, device=device) for x in (source, logits, scale)),
+            output,
+            1e-6,
+        ],
+        device=device,
+        block_dim=block_dim,
+    )
+    np.testing.assert_allclose(output.numpy(), expected, atol=8e-4)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

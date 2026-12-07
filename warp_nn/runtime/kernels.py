@@ -2597,13 +2597,18 @@ def _get_residual_layer_norm_kernel(width: int, dtype: type):
 
 
 def _create_gated_rms_norm_kernel(
-    tile_width: int, dtype: type, scale_dtype: type, norm_before_gate: bool
+    tile_width: int,
+    dtype: type,
+    scale_dtype: type,
+    norm_before_gate: bool,
+    gate_activation: str,
 ):
-    """Build fused RMSNorm-times-SiLU gating for recurrent attention."""
+    """Build fused RMSNorm and gating for recurrent attention."""
     TILE_WIDTH = tile_width
     DTYPE = dtype
     SCALE_DTYPE = scale_dtype
     NORM_BEFORE_GATE = norm_before_gate
+    SIGMOID_GATE = gate_activation == "sigmoid"
 
     @wp.func
     def square(value: dtype):
@@ -2625,6 +2630,10 @@ def _create_gated_rms_norm_kernel(
         value: dtype, gate: dtype, scale: scale_dtype, inverse_rms: float
     ):
         gate_fp32 = wp.float32(gate)
+        if SIGMOID_GATE:
+            normalized = dtype(wp.float32(value) * inverse_rms)
+            scaled = scale_dtype(wp.float32(normalized) * wp.float32(scale))
+            return dtype(wp.float32(scaled) / (1.0 + wp.exp(-gate_fp32)))
         silu = gate_fp32 / (wp.float32(1.0) + wp.exp(-gate_fp32))
         return dtype(
             wp.float32(value) * wp.float32(scale_dtype(scale)) * inverse_rms * silu
@@ -2648,7 +2657,7 @@ def _create_gated_rms_norm_kernel(
         output: wp.array2d(dtype=DTYPE),
         epsilon: float,
     ):
-        """Normalize each row, then multiply by its SiLU gate."""
+        """Apply gated RMS normalization to each row."""
         row = wp.tid()
         scale_row = row % scale.shape[0]
         typed_zero = DTYPE(0.0)
@@ -2695,11 +2704,17 @@ def _get_gated_rms_norm_kernel(
     dtype: type,
     norm_before_gate: bool = True,
     scale_dtype: type | None = None,
+    *,
+    gate_activation: str = "silu",
 ):
     """Return a cached recurrent gated-RMSNorm kernel and tile width."""
+    if gate_activation != "silu" and not (
+        gate_activation == "sigmoid" and norm_before_gate
+    ):
+        raise ValueError("Gated RMSNorm requires SiLU or normalization before sigmoid")
     tile_width = min(512, max(32, 1 << (width - 1).bit_length()))
     return tile_width, _create_gated_rms_norm_kernel(
-        tile_width, dtype, scale_dtype or dtype, norm_before_gate
+        tile_width, dtype, scale_dtype or dtype, norm_before_gate, gate_activation
     )
 
 
