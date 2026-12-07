@@ -947,9 +947,7 @@ def _decode_e4m3(value: wp.uint8) -> wp.float32:
     mantissa = bits & 7
     magnitude = wp.float32(mantissa) * wp.float32(0.001953125)
     if exponent != 0:
-        magnitude = (
-            wp.float32(1.0) + wp.float32(mantissa) * wp.float32(0.125)
-        ) * wp.pow(wp.float32(2.0), wp.float32(exponent - 7))
+        magnitude = wp.float32((8 + mantissa) << exponent) * wp.float32(0.0009765625)
     if bits & 128:
         magnitude = -magnitude
     return magnitude

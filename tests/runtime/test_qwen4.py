@@ -9,6 +9,7 @@ from tests.utilities import write_safetensors
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
 from warp_nn.runtime.operators import _allocate_partitioned_gqa, _launch_partitioned_gqa
+from warp_nn.runtime.qwen.experts import QwenMoEPlan, load_qwen_expert_weights
 from warp_nn.runtime.qwen.gated_residual import Qwen4GatedResidual
 from warp_nn.runtime.qwen.ngram import QwenNGramEmbedding, QwenNGramIndex
 from warp_nn.runtime.qwen.per_layer_embedding import Qwen4PerLayerEmbedding
@@ -16,6 +17,133 @@ from warp_nn.runtime.qwen.sparse_attention import (
     Qwen4SparseIndexer,
     Qwen4SparseKeySelector,
 )
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+@pytest.mark.parametrize("packed", [False, True])
+def test_qwen4_moe_matches_selected_expert_reference(tmp_path, packed):
+    rng = np.random.default_rng(47)
+    rows, hidden, width, experts = 3, 32, 16, 5
+
+    def rand(shape):
+        return rng.normal(0, 0.2, size=shape).astype(np.float16)
+
+    x = rand((rows, hidden))
+    weights = {
+        "gate.weight": rand((experts, hidden)),
+        "shared_expert.gate_up_proj": rand((2 * width, hidden)),
+        "shared_expert.down_proj.weight": rand((hidden, width)),
+        "shared_expert_gate.weight": rand((1, hidden)),
+    }
+    decoded = []
+    for name, shape in (
+        ("experts.gate_up_proj", (experts, 2 * width, hidden)),
+        ("experts.down_proj", (experts, hidden, width)),
+    ):
+        samples = rng.integers(0, 4, size=shape)
+        scales = rng.uniform(
+            0.03, 0.09, size=(experts, shape[1] // 8, shape[2] // 16)
+        ).astype(np.float32)
+        expanded = scales.repeat(8, axis=1).repeat(16, axis=2)
+        dense = (np.array([0.0, 0.5, 1.0, -1.0])[samples] * expanded).astype(np.float16)
+        decoded.append(dense)
+        weights[name] = dense
+        if packed:
+            weights[name] = np.array([0, 48, 56, 184], dtype=np.uint8)[samples]
+            weights[name + "_scale_inv"] = scales
+
+    def sigmoid(value):
+        return 1.0 / (1.0 + np.exp(-value.astype(np.float32)))
+
+    def mlp(source, up, down):
+        gate, value = np.split(source @ up.T, 2)
+        activation = (gate.astype(np.float32) * sigmoid(gate) * value).astype(
+            np.float16
+        )
+        return activation @ down.T
+
+    logits = (x @ weights["gate.weight"].T).astype(np.float32)
+    indices = np.argsort(-logits, axis=1)[:, :2]
+    weights_top_k = np.exp(np.take_along_axis(logits, indices, axis=1))
+    weights_top_k = (weights_top_k / weights_top_k.sum(axis=1, keepdims=True)).astype(
+        np.float16
+    )
+    expected = []
+    for row, source in enumerate(x):
+        routed = sum(
+            mlp(source, decoded[0][index], decoded[1][index]) * probability
+            for index, probability in zip(indices[row], weights_top_k[row])
+        )
+        shared = mlp(
+            source,
+            weights["shared_expert.gate_up_proj"],
+            weights["shared_expert.down_proj.weight"],
+        )
+        expected.append(
+            routed
+            + shared
+            * sigmoid(source @ weights["shared_expert_gate.weight"].T).astype(
+                np.float16
+            )
+        )
+    members = {}
+
+    def save(name, tensor):
+        storage = {
+            np.dtype("float16"): "F16",
+            np.dtype("uint8"): "F8_E4M3",
+            np.dtype("float32"): "F32",
+        }
+        members[name] = (storage[tensor.dtype], tensor.shape, tensor.tobytes())
+
+    for name in (
+        "gate.weight",
+        "shared_expert_gate.weight",
+        "shared_expert.down_proj.weight",
+    ):
+        save(name, weights[name])
+    gate, up = np.split(weights["shared_expert.gate_up_proj"], 2)
+    save("shared_expert.gate_proj.weight", gate)
+    save("shared_expert.up_proj.weight", up)
+    for suffix in ("", "_scale_inv") if packed else ("",):
+        up, down = (
+            weights["experts." + name + suffix]
+            for name in ("gate_up_proj", "down_proj")
+        )
+        if packed:
+            param = "weight" + suffix
+            for expert, (gate_up, down_proj) in enumerate(zip(up, down)):
+                gate, up_proj = np.split(gate_up, 2)
+                for name, tensor in (
+                    ("gate", gate),
+                    ("up", up_proj),
+                    ("down", down_proj),
+                ):
+                    save(f"experts.{expert}.{name}_proj.{param}", tensor)
+        else:
+            save("experts.gate_up_proj", up)
+            save("experts.down_proj", down)
+    checkpoint = tmp_path / "model.safetensors"
+    write_safetensors(checkpoint, members)
+    archive = SafeTensorArchive(checkpoint)
+    device = "cuda:0"
+    block_shape = (8, 16) if packed else None
+    device_weights = load_qwen_expert_weights(
+        archive, "", experts, device, block_shape=block_shape
+    )
+    device_weights.update(
+        archive.load(device, ("gate.weight", "shared_expert_gate.weight"))
+    )
+    plan = QwenMoEPlan(
+        wp.array(x, device=device),
+        device_weights,
+        "",
+        top_k=2,
+        block_shape=block_shape,
+    )
+    np.testing.assert_allclose(plan.execute().numpy(), expected, atol=5e-4, rtol=3e-3)
+    np.testing.assert_array_equal(plan.indices.numpy(), indices)
+    np.testing.assert_allclose(plan.probabilities.numpy(), weights_top_k, atol=3e-4)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
