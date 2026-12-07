@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LLM Post-Training Wiki · warp-nn</title>
+<style>
+:root{--bg:#f4f6f8;--paper:#fff;--ink:#17202a;--muted:#647180;--line:#dfe5eb;--blue:#315acb;--blue2:#eaf0ff;--green:#16856b;--green2:#e8f7f2;--amber:#a66a08;--amber2:#fff5db;--red:#b84343;--red2:#fff0f0;--purple:#7559c7;--shadow:0 10px 30px rgba(27,40,55,.07);--radius:16px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}code,kbd{font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:#f0f3f6;border:1px solid #e1e6eb;border-radius:6px;padding:.08rem .35rem}pre{overflow:auto;background:#19212b;color:#e9eef5;border-radius:12px;padding:16px;font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace}.shell{max-width:1440px;margin:auto;display:grid;grid-template-columns:270px minmax(0,900px);gap:28px;padding:28px}.side{position:sticky;top:20px;align-self:start;background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:20px;max-height:calc(100vh - 40px);overflow:auto}.brand{font-weight:800;font-size:17px;margin-bottom:2px}.side small{color:var(--muted)}.side nav{display:grid;gap:3px;margin-top:18px}.side nav a{padding:7px 9px;border-radius:8px;color:#3d4b59}.side nav a:hover{background:var(--blue2);text-decoration:none}.main{min-width:0}.hero{background:linear-gradient(135deg,#fff 0%,#f5f8ff 70%,#eef7f4 100%);border:1px solid var(--line);border-radius:22px;padding:34px 38px;box-shadow:var(--shadow);margin-bottom:22px}.eyebrow{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--blue);font-weight:800}.hero h1{font-size:38px;line-height:1.12;margin:8px 0 14px;letter-spacing:-.035em}.hero p{font-size:17px;color:#4e5d6b;max-width:760px}.pills{display:flex;flex-wrap:wrap;gap:8px;margin-top:20px}.pill{border:1px solid #cdd8e5;background:#fff;border-radius:999px;padding:5px 10px;font-size:12px;font-weight:700}.section{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:28px 30px;margin:0 0 20px}.section h2{font-size:25px;line-height:1.2;letter-spacing:-.02em;margin:0 0 12px}.section h3{font-size:18px;margin:25px 0 8px}.section h4{font-size:15px;margin:20px 0 6px}.lead{font-size:16px;color:#465563}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.card{border:1px solid var(--line);border-radius:13px;padding:16px;background:#fbfcfd}.card h3,.card h4{margin-top:0}.callout{border-left:4px solid var(--blue);background:var(--blue2);border-radius:10px;padding:13px 16px;margin:16px 0}.callout.good{border-color:var(--green);background:var(--green2)}.callout.warn{border-color:var(--amber);background:var(--amber2)}.callout.risk{border-color:var(--red);background:var(--red2)}.method{display:grid;grid-template-columns:145px 1fr;gap:18px;padding:18px 0;border-top:1px solid var(--line)}.method:first-of-type{border-top:0}.method-name{font-size:18px;font-weight:800}.method-name small{display:block;font-size:11px;color:var(--muted);letter-spacing:.06em;text-transform:uppercase;margin-top:2px}.tag{display:inline-block;border-radius:999px;font-size:11px;padding:2px 8px;background:#eef2f7;border:1px solid #dbe2e9;font-weight:700;margin:2px}.tag.good{background:var(--green2);color:#126b58}.tag.warn{background:var(--amber2);color:#865304}.tag.purple{background:#f0ebff;color:#6246b0}.flow{display:flex;align-items:stretch;gap:8px;flex-wrap:wrap;margin:16px 0}.step{flex:1 1 130px;background:#f8fafc;border:1px solid var(--line);border-radius:12px;padding:13px}.step b{display:block;color:var(--blue)}.arrow{align-self:center;color:#8c98a5;font-size:22px}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:12px}table{width:100%;border-collapse:collapse;min-width:680px}th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--line);vertical-align:top}th{background:#f5f7fa;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:#536271}tr:last-child td{border-bottom:0}.yes{color:var(--green);font-weight:800}.maybe{color:var(--amber);font-weight:800}.no{color:var(--red);font-weight:800}.formula{font:15px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;background:#f7f9fb;border:1px solid var(--line);border-radius:11px;padding:13px 16px;margin:12px 0}.checklist{list-style:none;padding:0}.checklist li{position:relative;padding-left:24px;margin:6px 0}.checklist li:before{content:"✓";position:absolute;left:0;color:var(--green);font-weight:900}.timeline{border-left:3px solid #dce5f2;margin-left:8px;padding-left:20px}.timeline>div{position:relative;margin:0 0 20px}.timeline>div:before{content:"";position:absolute;width:11px;height:11px;border-radius:50%;background:var(--blue);left:-27px;top:7px;border:3px solid #fff;box-shadow:0 0 0 1px #bfcce0}.kicker{font-size:12px;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.07em}.foot{color:var(--muted);font-size:12px;padding:8px 4px 35px}details{border:1px solid var(--line);border-radius:11px;padding:10px 13px;margin:9px 0;background:#fbfcfd}summary{cursor:pointer;font-weight:750}.compare strong{color:var(--blue)}
+@media(max-width:980px){.shell{grid-template-columns:1fr;padding:16px}.side{position:relative;top:0;max-height:none}.side nav{grid-template-columns:repeat(2,minmax(0,1fr))}.hero{padding:28px}.hero h1{font-size:32px}}@media(max-width:650px){.grid,.grid3{grid-template-columns:1fr}.method{grid-template-columns:1fr}.section{padding:22px 19px}.hero{padding:24px 20px}.hero h1{font-size:29px}.arrow{display:none}.side nav{grid-template-columns:1fr}}
+@media print{body{background:#fff}.shell{display:block;max-width:900px}.side{display:none}.section,.hero{box-shadow:none;break-inside:avoid}.section{border-color:#ccc}}
+</style>
+</head>
+<body>
+<div class="shell">
+<aside class="side">
+  <div class="brand">Post-training wiki</div>
+  <small>Qwen 3.5 / Muse Glimmer · warp-nn analysis</small>
+  <nav>
+    <a href="#map">1 · What should I use?</a>
+    <a href="#terms">2 · SFT, LoRA, DPO</a>
+    <a href="#training">3 · How training works</a>
+    <a href="#warp">4 · Warp autograd</a>
+    <a href="#backward">5 · Backward kernels</a>
+    <a href="#memory">6 · Memory reality</a>
+    <a href="#data">7 · Data and evaluation</a>
+    <a href="#models">8 · Qwen vs Muse</a>
+    <a href="#checkpoint">9 · Safetensors</a>
+    <a href="#roadmap">10 · Recommended roadmap</a>
+    <a href="#glossary">11 · Glossary</a>
+    <a href="#sources">12 · Sources</a>
+  </nav>
+</aside>
+
+<main class="main">
+<header class="hero">
+  <div class="eyebrow">Beginner guide · analysis only</div>
+  <h1>How to make an LLM better after pretraining</h1>
+  <p>“Post-training” is not one technique. It is a toolbox for changing behavior, adding domain fluency, aligning preferences, compressing deployment, or teaching a smaller model. This guide explains what each tool actually does and how a future warp-nn training path could be organized.</p>
+  <div class="pills"><span class="pill">Safetensors checkpoints</span><span class="pill">Single 96 GiB GPU</span><span class="pill">Warp-native option</span><span class="pill">Quality-first</span><span class="pill">No implementation yet</span></div>
+</header>
+
+<section class="section" id="map">
+  <div class="kicker">Start here</div><h2>Choose the method from the problem—not from the acronym</h2>
+  <p class="lead">Training is expensive and can make a model worse. First write down the exact failure you want to fix. The cheapest correct tool usually wins.</p>
+  <div class="table-wrap"><table>
+    <tr><th>Your actual goal</th><th>Best first approach</th><th>Why</th><th>Training?</th></tr>
+    <tr><td>Answer from changing/private documents</td><td><strong>RAG + prompting</strong></td><td>Knowledge stays editable and attributable.</td><td class="no">No</td></tr>
+    <tr><td>Reliable format, tone, tool calls, workflow</td><td><strong>LoRA SFT</strong></td><td>Teaches demonstrations without changing every base weight.</td><td class="yes">Yes</td></tr>
+    <tr><td>Broad domain language and concepts</td><td><strong>Continued pretraining</strong>, then SFT</td><td>Changes the model’s internal representation across many tasks.</td><td class="yes">Yes, expensive</td></tr>
+    <tr><td>Humans prefer answer A over answer B</td><td><strong>DPO after SFT</strong></td><td>Optimizes preferences, not factual knowledge.</td><td class="yes">Yes</td></tr>
+    <tr><td>Create a much smaller/faster model</td><td><strong>Distillation</strong></td><td>Transfers behavior from a large teacher to a smaller student.</td><td class="yes">Student training</td></tr>
+    <tr><td>Same model, less VRAM / more speed</td><td><strong>Calibrated PTQ</strong>; QAT if needed</td><td>Compression goal. It normally preserves or loses quality; it does not add intelligence.</td><td class="maybe">Sometimes</td></tr>
+    <tr><td>Use 250k context reliably</td><td><strong>Long-context data + evaluation</strong></td><td>YaRN changes positional extrapolation; it does not teach long-range reasoning.</td><td class="maybe">Often</td></tr>
+  </table></div>
+  <div class="callout good"><strong>Recommended default for a first serious experiment:</strong> a small, carefully evaluated LoRA SFT run on the model that already performs best on your task suite. Do not begin with full-parameter training or DPO.</div>
+</section>
+
+<section class="section" id="terms">
+  <div class="kicker">The acronyms</div><h2>SFT, LoRA, QLoRA, and DPO in plain language</h2>
+
+  <div class="method"><div class="method-name">SFT<small>Supervised fine-tuning</small></div><div>
+    <p>You provide examples of <strong>input → ideal output</strong>. The model predicts the next token, and cross-entropy loss penalizes disagreement with the ideal answer. SFT teaches behavior through demonstration: JSON schemas, tool selection, writing style, domain answers, refusal rules, or multi-turn workflows.</p>
+    <div class="formula">prompt + ideal response → model logits → cross-entropy loss → gradients → updated parameters</div>
+    <p><span class="tag good">Useful for behavior</span><span class="tag">Needs excellent examples</span><span class="tag warn">Can overfit</span></p>
+    <p><strong>SFT describes the objective.</strong> You can SFT all weights, only LoRA adapters, only the last layers, or another chosen subset.</p>
+  </div></div>
+
+  <div class="method"><div class="method-name">LoRA<small>Low-rank adaptation</small></div><div>
+    <p>LoRA freezes a large weight matrix <code>W</code> and learns two small matrices <code>A</code> and <code>B</code>. During inference their product adds a low-rank update:</p>
+    <div class="formula">y = x · Wᵀ + scale · x · Aᵀ · Bᵀ &nbsp;&nbsp; where rank(A,B) ≪ width(W)</div>
+    <p>Instead of updating billions of base parameters, we might train tens or hundreds of millions of adapter parameters. Adapters can remain separate, be switched per task, or be merged into BF16 weights for export.</p>
+    <p><strong>LoRA is not a training objective.</strong> It is a parameter-efficient way to perform SFT, DPO, or continued adaptation.</p>
+    <div class="callout warn"><strong>Subtle but important:</strong> frozen base weights do not eliminate backward propagation. To train adapters in early layers, gradients still travel backward through every later frozen layer. We can skip <em>base-weight gradients</em>, but not activation gradients.</div>
+  </div></div>
+
+  <div class="method"><div class="method-name">QLoRA<small>Quantized LoRA</small></div><div>
+    <p>QLoRA stores the frozen base model in a low-bit format—classically 4-bit—while training LoRA adapters in BF16/FP16. This saves enough memory to adapt large models on one GPU.</p>
+    <p>The quantized base is dequantized conceptually during matrix multiplication. Gradients flow through activations and adapters, but the quantized base weights remain frozen.</p>
+    <p><span class="tag good">Best single-GPU fit</span><span class="tag purple">Usually 4-bit base</span><span class="tag warn">More numerical/backend complexity</span></p>
+    <p>warp-nn’s current Q8_0 path is not automatically “QLoRA.” A training path needs differentiable activation propagation and must define exactly how quantized matrix multiplication participates in backward.</p>
+  </div></div>
+
+  <div class="method"><div class="method-name">DPO<small>Direct preference optimization</small></div><div>
+    <p>For each prompt, DPO receives a <strong>chosen</strong> answer and a <strong>rejected</strong> answer. It makes the chosen answer more likely relative to the rejected answer, while comparing against a reference policy so the model does not drift without limit.</p>
+    <div class="formula">prompt + chosen + rejected → policy/reference log-probabilities → preference loss</div>
+    <p>DPO is useful when both answers are plausible but humans consistently prefer one: concise vs verbose, correct tool choice, tone, instruction priority, or safe decision-making. It is <strong>not a good mechanism for injecting facts</strong>.</p>
+    <p><span class="tag">Usually after SFT</span><span class="tag warn">Needs preference pairs</span><span class="tag warn">Roughly more forward compute</span></p>
+  </div></div>
+
+  <div class="method"><div class="method-name">CPT<small>Continued pretraining</small></div><div>
+    <p>Continue the original next-token pretraining objective on a large domain corpus. This can teach broad legal, scientific, codebase, language, or organization-specific representations. It normally requires far more data than SFT and should be followed by SFT to restore assistant behavior.</p>
+    <p><strong>Good fit:</strong> hundreds of millions or billions of clean domain tokens used across many tasks. <strong>Bad fit:</strong> a small pile of documents that could be retrieved with RAG.</p>
+  </div></div>
+
+  <div class="method"><div class="method-name">Distillation<small>Teacher → student</small></div><div>
+    <p>A large teacher generates answers, logits, tool traces, or rationales for a broad prompt set. A smaller student trains to imitate the teacher while still being evaluated against real ground truth. The goal is a new, substantially smaller model—not a slightly altered 30B model.</p>
+  </div></div>
+
+  <div class="method"><div class="method-name">PTQ / QAT<small>Quantization</small></div><div>
+    <p><strong>Post-training quantization (PTQ)</strong> compresses a trained model afterward, optionally using representative calibration data to choose clipping and scales. <strong>Quantization-aware training (QAT)</strong> simulates deployment quantization during training so weights/adapters adapt to its error.</p>
+    <p>Q8, FP8, NVFP4, AWQ, and GPTQ are not interchangeable labels: format, scale layout, calibration algorithm, and execution kernel must agree.</p>
+  </div></div>
+</section>
+
+<section class="section" id="training">
+  <div class="kicker">Mechanics</div><h2>What actually happens during one training step?</h2>
+  <div class="flow">
+    <div class="step"><b>1 · Batch</b>Tokenize prompts and target answers. Mask prompt tokens if loss should apply only to the answer.</div><div class="arrow">→</div>
+    <div class="step"><b>2 · Forward</b>Run the model and retain or recompute information needed for gradients.</div><div class="arrow">→</div>
+    <div class="step"><b>3 · Loss</b>Cross-entropy for SFT, preference loss for DPO, or another objective.</div><div class="arrow">→</div>
+    <div class="step"><b>4 · Backward</b>Propagate derivatives from loss to trainable parameters.</div><div class="arrow">→</div>
+    <div class="step"><b>5 · Optimizer</b>Adam/SGD updates parameters; gradients are cleared; checkpoint periodically.</div>
+  </div>
+  <h3>Gradient intuition</h3>
+  <p>A gradient answers: <em>“If this number changed slightly, how would the loss change?”</em> Backpropagation applies the chain rule from the scalar loss backward through every operation.</p>
+  <div class="grid">
+    <div class="card"><h4>Linear projection</h4><div class="formula">Y = XWᵀ<br>dX = dY·W<br>dW = dYᵀ·X</div><p>For frozen LoRA base weights, <code>dW</code> can be skipped, but <code>dX</code> is still required.</p></div>
+    <div class="card"><h4>Why memory grows</h4><p>Backward needs activations or enough information to reconstruct them. Optimizers also retain moments. Activation checkpointing saves memory by discarding intermediates and recomputing forward sections during backward.</p></div>
+  </div>
+  <div class="callout"><strong>Inference cache ≠ training memory.</strong> A model fitting 250k inference KV cache does not mean 250k training fits. Training retains/recomputes layer activations and runs backward; exact full attention is also quadratic in sequence length.</div>
+</section>
+
+<section class="section" id="warp">
+  <div class="kicker">Feasibility</div><h2>Can Warp autograd produce the gradients?</h2>
+  <p class="lead"><strong>Yes, for differentiable Warp kernels.</strong> Warp’s <code>wp.Tape</code> records kernel launches and generates/replays adjoint kernels during <code>Tape.backward()</code>. warp-nn already contains working Adam and SGD optimizers plus differentiable training examples.</p>
+  <pre>loss = wp.zeros(1, dtype=wp.float32, requires_grad=True, device=device)
+with wp.Tape() as tape:
+    forward(...)
+    cross_entropy(..., loss)
+tape.backward(loss)
+optimizer.step()
+optimizer.zero_grad()</pre>
+  <h3>Why the current text runtime cannot simply enable Tape</h3>
+  <div class="grid">
+    <div class="card"><h4>Inference kernels are intentionally one-way</h4><p>Many current LLM kernels use <code>enable_backward=False</code>. Native <code>wp.func_native</code> MMA/DP4A code does not automatically expose its math to Warp’s source-to-source adjoint generator.</p></div>
+    <div class="card"><h4>Mutation and caches</h4><p>KV caches, recurrent states, circular buffers, online softmax state, and in-place residual/state updates complicate reverse-mode semantics. A training forward should use an explicit training state design.</p></div>
+    <div class="card"><h4>Tile/native support</h4><p>Some ordinary Warp expressions can be differentiated automatically. Highly optimized tile/native kernels need validation and often explicit backward implementations.</p></div>
+    <div class="card"><h4>CUDA graphs</h4><p>Graphs can eventually capture stable training steps, but correctness and gradient checks come first. Backward and optimizer buffers must all be preallocated and stable.</p></div>
+  </div>
+  <h3>Concrete Warp 1.16 boundaries found in the local audit</h3>
+  <ul>
+    <li><strong>Disabled launches are skipped in reverse:</strong> Tape records them, warns, and launches no adjoint when <code>enable_backward=False</code>.</li>
+    <li><strong>BF16 tile matmul is forward-only:</strong> Warp supports tile-matmul automatic differentiation for suitable FP16/FP32/FP64 cases, but rejects BF16 operands when backward is enabled. Our principal model dtype therefore needs explicit BF16 Linear backward kernels or an optional library backend.</li>
+    <li><strong>Native code needs an adjoint:</strong> <code>wp.func_native</code> accepts explicit adjoint/replay snippets, but warp-nn's optimized MMA/DP4A primitives currently provide forward code only.</li>
+    <li><strong>cuBLAS is opaque to Tape:</strong> raw pointer calls are not differentiable Warp kernel launches. Their backward GEMMs must be scheduled explicitly.</li>
+    <li><strong>Custom function gradients are possible:</strong> <code>@wp.func_grad</code> can define a derivative for a concrete typed Warp function. Warp 1.16 does not accept generic <code>Any</code> signatures here, so cached dtype-specific factories are appropriate.</li>
+    <li><strong>Explicit callbacks can compose with Tape:</strong> <code>Tape.record_func()</code> can register a Python backward callback with gradient arrays, allowing a functional training executor to combine explicit heavy-operator backward launches with Tape-generated simple adjoints.</li>
+  </ul>
+  <p>During development, <code>wp.config.verify_autograd_array_access = True</code> can help catch cases where a later in-place write destroys a primal value required during reverse mode.</p>
+  <h3>A sensible hybrid</h3>
+  <p>Use Warp autograd to build a readable reference training path and obtain gradients for simple supported operations. Add explicit backward kernels only after numerical gradient tests prove the reference and profiling identifies a real bottleneck.</p>
+  <div class="callout good"><strong>Best engineering principle:</strong> inference and training may share layouts, planning, model configuration, checkpoint loading, and kernel helpers—without forcing the fastest inference kernel to also be the training kernel.</div><div class="callout warn"><strong>Initial training forward should be functional:</strong> no KV-cache decode abstraction, sampling, circular-cache mutation, cross-layer output pooling, or in-place recurrent state that destroys saved primals. Those are excellent inference techniques but the wrong starting abstraction for reverse mode.</div>
+</section>
+
+<section class="section" id="backward">
+  <div class="kicker">Performance architecture</div><h2>Where hand-written backward kernels would pay</h2>
+  <p>Explicit backward kernels are justified when they save major memory traffic, fuse reductions, avoid generating base-weight gradients, or support a native forward operation that Warp cannot differentiate. They should live in a separate training-focused module and reuse geometry/helpers rather than copy model code.</p>
+  <div class="table-wrap"><table>
+    <tr><th>Operation</th><th>First implementation</th><th>Optimized direction</th><th>Priority</th></tr>
+    <tr><td>Cross-entropy + log-softmax</td><td>Warp differentiable reference</td><td>Fused loss/backward; never materialize full softmax</td><td class="yes">High</td></tr>
+    <tr><td>Dense Linear / LoRA</td><td>Reference tiled GEMMs</td><td>Explicit <code>dX</code>, optional <code>dW</code>, fused adapter gradients; native MMA where measured</td><td class="yes">Highest</td></tr>
+    <tr><td>RMSNorm / residual RMS</td><td>Autograd reference</td><td>Fused row reductions and residual gradient</td><td class="yes">High</td></tr>
+    <tr><td>SwiGLU / sigmoid gates</td><td>Autograd</td><td>Fused elementwise backward</td><td class="maybe">Medium</td></tr>
+    <tr><td>RoPE / reorder / residual</td><td>Autograd or explicit simple inverse/scatter</td><td>Fuse with Q/K preparation if worthwhile</td><td>Low–medium</td></tr>
+    <tr><td>Softmax attention</td><td>Small reference kernel</td><td>FlashAttention-style backward with recomputation</td><td class="yes">Very high, difficult</td></tr>
+    <tr><td>Qwen gated-delta / recurrence</td><td>Explicit mathematical reference</td><td>Chunked reverse recurrence + checkpointing</td><td class="yes">Very high, difficult</td></tr>
+    <tr><td>Embedding</td><td>Gather + gradient scatter</td><td>Sparse/index-coalesced accumulation when trainable</td><td>Low if frozen</td></tr>
+    <tr><td>Q8/FP4 base projection</td><td>Frozen quantized forward + BF16 adapter path</td><td>Efficient activation gradient through quantized weight</td><td class="yes">High for QLoRA</td></tr>
+  </table></div>
+  <h3>Proposed separation—not implementation yet</h3>
+  <pre>warp_nn/training/
+  objectives.py          # SFT and preference losses
+  lora.py                # reusable adapter injection and merge
+  checkpoint.py          # safetensors model/adapter/optimizer state
+  kernels.py             # readable differentiable reference kernels
+  backward.py            # measured explicit backward kernels
+  trainer.py             # batching, accumulation, checkpointing, graphs
+  evaluation.py          # frozen task and regression suites</pre>
+  <p>The model-specific Qwen/Muse code should describe topology and special semantics only. Linear, LoRA, loss, checkpointing, optimizer, graph orchestration, and most backward kernels should be shared.</p>
+  <div class="callout warn"><strong>Do not optimize backward from day one.</strong> Every custom backward must pass finite-difference checks, compare with an independent reference, survive graph replay, and preserve memory bounds. A fast wrong gradient can appear to train while silently damaging the model.</div>
+</section>
+
+<section class="section" id="memory">
+  <div class="kicker">One RTX Pro 6000 · 96 GiB</div><h2>What is realistic on this machine?</h2>
+  <div class="grid3">
+    <div class="card"><h4>Full 30B Adam training</h4><p class="no">Not realistically resident.</p><p>BF16 weights alone are roughly 54–60 GiB. Gradients, FP32 master weights, and two Adam moments push the rough total into several hundred GiB before activations.</p></div>
+    <div class="card"><h4>BF16 LoRA</h4><p class="maybe">Plausible but tight.</p><p>Frozen BF16 base + adapters + activations can fit with batch 1, short sequences, gradient accumulation, and aggressive checkpointing.</p></div>
+    <div class="card"><h4>QLoRA</h4><p class="yes">Most practical.</p><p>A frozen low-bit base leaves room for BF16 adapters, optimizer state, and activations. It is the best first serious single-GPU target.</p></div>
+  </div>
+  <h3>Sequence length matters more than beginners expect</h3>
+  <div class="table-wrap"><table>
+    <tr><th>Training length</th><th>Single-GPU outlook</th><th>Comment</th></tr>
+    <tr><td>1k–2k</td><td class="yes">Comfortable QLoRA target</td><td>Good for initial tool/style experiments.</td></tr>
+    <tr><td>4k–8k</td><td class="maybe">Likely with checkpointing</td><td>Batch size may be one; accumulate gradients.</td></tr>
+    <tr><td>16k–32k</td><td class="maybe">Specialized and expensive</td><td>Needs memory-efficient attention and careful scheduling.</td></tr>
+    <tr><td>100k–250k</td><td class="no">Not a practical first target</td><td>Training activations/backward and exact attention dominate. Use shorter curricula and focused long-context experiments.</td></tr>
+  </table></div>
+  <p>Other important techniques: mixed precision, gradient accumulation, activation checkpointing/recomputation, optimizer-state compression, sequence packing, selective layer training, and offload. Offload can make impossible jobs technically run, but may make them unacceptably slow.</p>
+</section>
+
+<section class="section" id="data">
+  <div class="kicker">The main source of quality</div><h2>Data and evaluation matter more than optimizer cleverness</h2>
+  <div class="grid">
+    <div class="card"><h4>SFT dataset</h4><ul><li>Start with 1k–10k excellent examples, not 100k noisy ones.</li><li>Use the exact production chat template and tool schema.</li><li>Include tool failures, corrections, ambiguous requests, and multi-turn continuations.</li><li>Do not train on generated answers without auditing them.</li></ul></div>
+    <div class="card"><h4>Preference dataset</h4><ul><li>Prompt + clearly better chosen response + plausible rejected response.</li><li>Use blind human comparisons where possible.</li><li>Bad synthetic negatives create a trivial classifier, not better judgment.</li><li>Measure verbosity, diversity, factuality, and safety regressions.</li></ul></div>
+  </div>
+  <h3>Freeze evaluation before creating training data</h3>
+  <ol>
+    <li>Write 100–500 representative prompts, including current failures.</li>
+    <li>Split by source, project, user, or time—not merely random rows.</li>
+    <li>Keep the final test set out of all prompt engineering and training loops.</li>
+    <li>Score task correctness, exact schema/JSON, tool execution success, factual support, latency, and memory.</li>
+    <li>Include general tasks to detect loss of broad capability.</li>
+    <li>Use blind human comparison where automated metrics are inadequate.</li>
+  </ol>
+  <div class="callout risk"><strong>Training loss is not the product metric.</strong> A lower loss can coexist with more hallucination, worse tool use, repetitive style, lost diversity, or catastrophic forgetting.</div>
+</section>
+
+<section class="section" id="models">
+  <div class="kicker">Installed checkpoints</div><h2>Qwen versus Muse considerations</h2>
+  <div class="grid">
+    <div class="card"><h3>Qwen 3.5 / 3.8 27B</h3><ul><li>The local 16-bit checkpoint is the cleaner first training source.</li><li>Hybrid full attention + linear recurrent attention makes backward implementation more involved.</li><li>Broad ecosystem conventions make dataset/template comparisons easier.</li><li>Preserve its exact reasoning and tool template.</li></ul></div>
+    <div class="card"><h3>Muse Glimmer 30B</h3><ul><li>Preserve ATEM special tokens and <code>to=self</code>, <code>to=user</code>, and tool-recipient channels exactly.</li><li>A generic ChatML converter can silently break reasoning/tool behavior.</li><li>Sliding/full-attention mix needs correct backward semantics.</li><li>Long-context YaRN mechanics do not prove learned quality beyond the native 131k range.</li></ul></div>
+  </div>
+  <p><strong>Model choice rule:</strong> establish a frozen task suite, run both bases, and adapt the model that already makes the fewest important mistakes. Fine-tuning usually amplifies a capable base more reliably than repairing a fundamentally weaker one.</p>
+</section>
+
+<section class="section" id="checkpoint">
+  <div class="kicker">Chosen format</div><h2>Safetensors as the canonical checkpoint</h2>
+  <p>Safetensors is a good choice for training. It is simple, mmap-friendly, shardable, and does not execute arbitrary code. The tensor file does not replace the surrounding model assets.</p>
+  <div class="grid">
+    <div class="card"><h4>Save separately</h4><ul><li>Base or merged model tensors</li><li>LoRA adapter tensors</li><li>Optimizer moments and step counter</li><li>Training progress / RNG state</li><li>Configuration and training manifest</li></ul></div>
+    <div class="card"><h4>Keep beside it</h4><ul><li><code>config.json</code></li><li>Tokenizer vocabulary/merges</li><li>Chat template and special tokens</li><li>Dataset/evaluation version IDs</li><li>License and provenance</li></ul></div>
+  </div>
+  <pre>checkpoint-0001000/
+  adapter.safetensors
+  optimizer-00001-of-00002.safetensors
+  optimizer-00002-of-00002.safetensors
+  trainer_state.json
+  adapter_config.json
+  tokenizer assets / chat template reference</pre>
+  <p>For deployment, adapters may stay separate or be merged once into BF16 weights. A GGUF writer can later export the merged deployment checkpoint and quantize it. Repeatedly merging updates into Q8 GGUF weights would accumulate quantization error and is not recommended.</p>
+  <div class="callout good"><strong>Quality-safe workflow:</strong> train and preserve a BF16 reference checkpoint; derive Q8/FP8/NVFP4 deployment artifacts from it; always compare those artifacts back to the BF16 reference.</div>
+</section>
+
+<section class="section" id="roadmap">
+  <div class="kicker">Recommended order</div><h2>A low-risk learning and implementation roadmap</h2>
+  <div class="timeline">
+    <div><h3>Phase 0 · Define one useful target</h3><p>Choose a bounded behavior such as reliable tool JSON, concise code review, or domain question answering. Build baseline and held-out evaluation sets first.</p></div>
+    <div><h3>Phase 1 · Prove the data without training infrastructure</h3><p>Try prompting/RAG. If demonstrations reliably fix the behavior, the task is a good SFT candidate. Manually audit every initial example.</p></div>
+    <div><h3>Phase 2 · Tiny differentiable reference</h3><p>Use Warp Tape on a toy transformer/one block. Implement cross-entropy, verify finite-difference gradients, optimizer steps, checkpoint save/resume, and decreasing held-out loss.</p></div>
+    <div><h3>Phase 3 · LoRA SFT, last layers first</h3><p>Attach shared LoRA modules to a small subset of projections. Use short sequences and a small dataset. Verify exact adapter loading/merging and inference equivalence.</p></div>
+    <div><h3>Phase 4 · Full-depth LoRA / QLoRA</h3><p>Add activation checkpointing and the missing Qwen/Muse backward operators. Profile. Hand-write only the backward kernels that dominate real step time or memory.</p></div>
+    <div><h3>Phase 5 · DPO only if preference data exists</h3><p>Start from a good SFT adapter. Compare against SFT on blind preference and task-regression suites. Revert if gains are merely verbosity/style artifacts.</p></div>
+    <div><h3>Phase 6 · Deployment quantization</h3><p>Calibrate representative workloads, export opt-in formats, validate logits/tasks/tool behavior, then benchmark end-to-end speed and memory.</p></div>
+  </div>
+  <h3>What I recommend we do first</h3>
+  <ol>
+    <li>Do not implement full training yet.</li>
+    <li>Pick one model and one measurable behavioral deficiency.</li>
+    <li>Create a small evaluation suite and 1k–3k high-quality SFT examples.</li>
+    <li>Prototype Warp-autograd gradients on a tiny matching block.</li>
+    <li>Make safetensors adapter checkpointing round-trip exactly.</li>
+    <li>Only then estimate the work for full-depth Qwen or Muse LoRA.</li>
+  </ol>
+</section>
+
+<section class="section" id="glossary">
+  <div class="kicker">Reference</div><h2>Compact glossary</h2>
+  <details open><summary>Adapter</summary><p>A small trainable module attached to a frozen model. LoRA is one adapter design.</p></details>
+  <details><summary>Base model / policy / reference model</summary><p>The base is the starting checkpoint. In preference training, the policy is being updated; the reference remains fixed and constrains drift.</p></details>
+  <details><summary>Epoch, batch, microbatch, gradient accumulation</summary><p>An epoch processes a dataset once. A batch contributes to one optimizer step. A microbatch is the portion fitting in memory; gradients from several microbatches can be accumulated before stepping.</p></details>
+  <details><summary>Learning rate</summary><p>The optimizer step size. Too high can destroy behavior quickly; too low may produce no useful adaptation.</p></details>
+  <details><summary>Rank</summary><p>LoRA’s low-dimensional bottleneck. Higher rank adds capacity, parameters, optimizer memory, and possible overfitting.</p></details>
+  <details><summary>Activation checkpointing</summary><p>Discard selected forward intermediates and recompute them during backward to exchange extra compute for much lower memory.</p></details>
+  <details><summary>Catastrophic forgetting</summary><p>The adapted model improves on new data while losing useful capabilities learned previously.</p></details>
+  <details><summary>Calibration</summary><p>Representative forward data used to choose quantization scales/clipping or measure a deployment format. Usually no labels are needed.</p></details>
+</section>
+
+<section class="section" id="sources">
+  <div class="kicker">Primary reading</div><h2>Sources and next reading</h2>
+  <ul>
+    <li><a href="https://nvidia.github.io/warp/modules/differentiability.html">NVIDIA Warp · Differentiability / Tape</a></li>
+    <li><a href="https://arxiv.org/abs/2106.09685">LoRA: Low-Rank Adaptation of Large Language Models</a></li>
+    <li><a href="https://arxiv.org/abs/2305.14314">QLoRA: Efficient Finetuning of Quantized LLMs</a></li>
+    <li><a href="https://arxiv.org/abs/2305.18290">Direct Preference Optimization</a></li>
+    <li><a href="https://arxiv.org/abs/2203.02155">Training language models to follow instructions with human feedback</a></li>
+    <li><a href="https://arxiv.org/abs/2004.10964">Domain-Adaptive Pretraining</a></li>
+    <li><a href="https://arxiv.org/abs/1503.02531">Distilling the Knowledge in a Neural Network</a></li>
+    <li><a href="https://arxiv.org/abs/2211.10438">SmoothQuant</a> · <a href="https://arxiv.org/abs/2210.17323">GPTQ</a> · <a href="https://arxiv.org/abs/2306.00978">AWQ</a></li>
+  </ul>
+  <p class="muted">Local code audit basis: Warp 1.16 provides Tape, custom function gradients/replay, Adam and SGD infrastructure in warp-nn; the current high-performance text runtime deliberately disables backward on many inference-specialized kernels.</p>
+</section>
+
+<p class="foot">Uncommitted analysis document · 29 Aug 2026 · Assumes “Muse Spark” refers to the installed Muse Glimmer 30B checkpoint. No training implementation or checkpoint mutation was performed.</p>
+</main>
+</div>
+</body>
+</html>

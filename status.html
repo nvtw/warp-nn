@@ -1,0 +1,668 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>warp-nn inference status</title>
+<style>
+:root{color-scheme:light;--bg:#f5f7fb;--card:#fff;--ink:#172033;--muted:#687386;--line:#e2e7ef;--green:#13865f;--amber:#a96f08}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.4 Inter,ui-sans-serif,system-ui,sans-serif}main{width:min(1080px,calc(100% - 30px));margin:20px auto 28px}header{display:flex;justify-content:space-between;align-items:end;gap:20px;margin-bottom:12px}h1{margin:0;font-size:24px}h2{margin:0 0 8px;font-size:14px}p{margin:5px 0}.muted{color:var(--muted)}.pill,.tag{display:inline-block;padding:4px 8px;border-radius:999px;background:#edf9f4;color:#08704e;font-weight:700}.tag{padding:2px 6px;font-size:10px}.tag.opt{background:#eef2ff;color:#4058a8}.tag.exp{background:#fff5dc;color:#805605}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:9px}.card{padding:13px;border:1px solid var(--line);border-radius:12px;background:var(--card);box-shadow:0 2px 8px #26385c09}.metric strong{display:block;margin:2px 0;font-size:21px}.span2{grid-column:span 2}.full{grid-column:1/-1}section{margin-top:9px}.good{color:var(--green)}.warn{color:var(--amber)}ul{margin:5px 0 0;padding-left:18px}li{margin:4px 0}.stack{display:flex;height:27px;margin:9px 0;overflow:hidden;border-radius:7px;background:#edf1f5}.stack span{height:100%}.legend{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;color:var(--muted);font-size:11px}.legend i{display:inline-block;width:9px;height:9px;margin-right:5px;border-radius:2px}.table{width:100%;border-collapse:collapse}.table th,.table td{padding:5px 6px;border-bottom:1px solid var(--line);text-align:right}.table th:first-child,.table td:first-child{text-align:left}.table th{color:var(--muted);font-size:10.5px}.table tr:last-child td{border:0}code{padding:1px 4px;border-radius:4px;background:#eff2f7;font-size:11px}.notice{margin:0 0 10px;padding:11px 13px;border:1px solid #edc665;border-radius:10px;background:#fff8dc;color:#664708}.notice code{display:block;margin-top:5px;padding:6px;background:#fffdf3;white-space:nowrap;overflow:auto}.foot{margin-top:10px;text-align:center;color:var(--muted);font-size:11px}@media(max-width:720px){.grid{grid-template-columns:1fr 1fr}.span2{grid-column:span 2}.legend{grid-template-columns:1fr 1fr}header{align-items:start;flex-direction:column}}</style>
+</head>
+<body>
+<main>
+<article class="card full" style="margin-bottom:10px;border-color:#55b98e;background:linear-gradient(135deg,#fff 0%,#e7faf1 100%)">
+<h2>Qwen official-sampling speculative quality closeout · 10 September 2026 · 9ad6627 / 56ebf4b</h2>
+<table class="table"><tr><th>BF16 path</th><th>Short coding</th><th>249,856 endpoint</th><th>Official sampling</th></tr><tr><td>Ordinary</td><td>24.29 tok/s</td><td>11.86 tok/s</td><td>temperature 1 / top-p .95 / top-k 20</td></tr><tr><td>Embedded MTP</td><td><strong>41.19 tok/s</strong></td><td><strong>28.88 tok/s</strong></td><td class="good">supported</td></tr><tr><td>DFlash2</td><td>—</td><td><strong>37.10 tok/s</strong></td><td class="good">supported</td></tr></table>
+<p><strong class="good">Quality evidence:</strong> real BF16 MTP matches ordinary greedy output for 256/256 tokens; DFlash verifier rows are exactly causal; all eight real-proposal top-20 sets and argmaxes match one-row decode; official constrained probability total-variation distance is 0–5.6e-17. A 2,048-token DFlash state rebuild retains the same argmax and top-20 set without cumulative drift. Forty-one focused Qwen tests pass.</p>
+<p>The saved 16,107-token Minesweeper failure was a legal target-model sampled trajectory: 160 audited tokens across five corruption/repetition windows all remain inside ordinary BF16's top 20. Commit <code>56ebf4b</code> adds a distribution-neutral safety stop after one exact 64-token sequence appears three times; it would have prevented the final 8,837 repeated tokens. Maximum-context figures use the established warmed sparse-cache decode protocol and do not claim populated-document quality.</p>
+</article>
+<article class="card full" style="margin-bottom:10px;border-color:#55b98e;background:linear-gradient(135deg,#fff 0%,#e7faf1 100%)">
+<h2>Fair natural-context DFlash closeout · 10 September 2026 · 21ea9e3</h2>
+<table class="table"><tr><th>Context</th><th>Warp NVFP4 + DFlash2</th><th>EXL3 4 bpw + MTP4</th><th>Warp gap</th><th>Accepted drafts/cycle</th></tr><tr><td>4,096</td><td><strong>110.69 tok/s</strong></td><td>139.03 tok/s</td><td>20.4%</td><td>3.00 / 2.28</td></tr><tr><td>130,000</td><td><strong>62.50 tok/s</strong></td><td>85.34 tok/s</td><td>26.8%</td><td>1.96 / 1.78</td></tr><tr><td>249,856</td><td><strong>66.30 tok/s</strong></td><td>77.17 tok/s</td><td class="good">14.1%</td><td>2.88 / 2.46</td></tr></table>
+<p><strong class="good">Real populated-cache result:</strong> the maximum-context DFlash path is 1.95× the same Warp target's 34.00 tok/s; EXL3 target is 40.12 tok/s. Combined Warp target+DFlash prefill is 976.3 / 290.8 / 158.9 tok/s at 4k / 130k / maximum. These 128-token greedy runs pass exactly the same canonical WikiText token IDs to both runtimes.</p>
+<p><strong class="good">Interactive path committed and smoke-tested:</strong> <code>qwen_chat.py --dflash-path PATH --temperature 0</code> now streams full DFlash batches and uses ordinary decode only for the short final tail. Commit <code>21ea9e3</code>; 17 focused chat tests plus Ruff pass.</p>
+<p class="muted">The EXL3 tokenizer segments this corpus differently after token 12,272, so the shared Warp token-ID array was passed directly to both models. Future exploration will use short/sparse runs; a fully populated maximum-context run is reserved for final validation of an already proven change.</p>
+</article>
+<article class="card full" style="margin-bottom:10px;border-color:#55b98e;background:linear-gradient(135deg,#fff 0%,#e7faf1 100%)">
+<h2>NVFP4 DFlash verifier-head reuse · 10 September 2026 · 8cf03cf</h2>
+<table class="table"><tr><th>Context</th><th>Q3_K target head</th><th>Shared resident BF16 head</th><th>Gain</th></tr><tr><td>4k</td><td>87.4 tok/s</td><td><strong>104.0 tok/s</strong></td><td class="good">+19.0%</td></tr><tr><td>130k</td><td>60.6 tok/s</td><td><strong>69.7 tok/s</strong></td><td class="good">+15.0%</td></tr><tr><td>249,856</td><td>57.3 tok/s</td><td><strong>59.1 tok/s</strong></td><td class="good">+3.2%</td></tr></table>
+<p><strong class="good">Committed lean win:</strong> the target verifier reuses the BF16 LM head that DFlash already materializes from the NVFP4 checkpoint's Q3_K head. It adds no tensor, kernel, dependency, or non-speculative work. At 130k, target verification falls from 48.2 to 41.2 ms per cycle; the removed Q3_K projection alone cost 8.64 ms.</p>
+<p class="muted">Controlled old/new runs used the identical runner, prompt, cache geometry, 128-token target, and accepted path at 4k and 130k. Three independent 64-token short prompts match the old verifier exactly and improve 18–21%; 181 focused tests pass. The sparse maximum-context path takes one different marginal decision, so its +3.2% is reported separately rather than treated as exact-path quality evidence.</p>
+</article>
+<article class="card full" style="margin-bottom:10px;border-color:#55b98e;background:linear-gradient(135deg,#fff 0%,#e7faf1 100%)">
+<h2>Qwen long-prefill Flash GQA · 10 September 2026 · 343d019</h2>
+<table class="table">
+<tr><th>Target format</th><th>Old @32k / chunk 2048</th><th>Flash @32k / chunk 2048</th><th>Gain</th></tr>
+<tr><td>Q8_0</td><td>431.0 tok/s</td><td><strong>623.4 tok/s</strong></td><td class="good">+44.6%</td></tr>
+<tr><td>BF16</td><td>531.7 tok/s</td><td><strong>850.0 tok/s</strong></td><td class="good">+59.9%</td></tr>
+<tr><td>NVFP4</td><td>467.8 tok/s</td><td><strong>700.2 tok/s</strong></td><td class="good">+49.7%</td></tr>
+</table>
+<p><strong class="good">Committed structural win:</strong> Qwen now reuses the existing tensor-core online Flash-GQA kernel for prefill chunks of at least 256 tokens. One workspace is shared by all full-attention layers; decode, MTP, DFlash verification, short prompts, and CPU execution keep their existing paths. Against the original Q8 256-row setup, choosing a 2048-row chunk raises 32k prefill from 400.8 to <strong>623.4 tok/s (+55.5%)</strong>.</p>
+<p>Fresh same-GPU EXL3 baselines (4 bpw SC, FP16 KV, four-token embedded MTP) are target/MTP <strong>69.3 / 152.2</strong> tok/s at matched-prompt 4k, <strong>50.8 / 144.2</strong> at 130k, and <strong>40.0 / 96.9</strong> at 249,856. Long rows used a separate repeated-natural prompt; acceptance was 2.56 / 3.74 / 3.41 drafts per target round. Greedy outputs matched target on the matched 4k run and both long runs.</p>
+<p class="muted">Controlled old/new runs used identical model, prompt, GPU, 32k context, 2048-row chunk, and one process; all three formats selected the same next token. FP16/BF16 D256 numerical and graph-replay gates plus Qwen/Q8/NVFP4/operator suites pass 198 tests. DFlash decode throughput remains the 4k/130k/249,856 table below; a fully initialized Q8 130k prompt reached 34.0–35.0 accepted tok/s versus the earlier 28.1 sparse-cache estimate.</p>
+</article>
+<article class="card full" style="margin-bottom:10px;border-color:#63bd98;background:linear-gradient(135deg,#fff 0%,#eafaf3 100%)">
+<h2>Qwen3.8-27B DFlash2 speculative decode · 9 September 2026 · adde2ff</h2>
+<table class="table">
+<tr><th>Verified target</th><th>4k</th><th>130k</th><th>249,856</th><th>Greedy quality</th></tr>
+<tr><td>NVFP4</td><td><strong>107.2</strong></td><td><strong>56.3</strong></td><td><strong>56.8</strong></td><td>coherent; batch numerics differ</td></tr>
+<tr><td>Q8_0</td><td><strong>41.1</strong></td><td><strong>28.1</strong></td><td><strong>28.6</strong></td><td class="good">exact, 3 × 64 tokens</td></tr>
+<tr><td>BF16</td><td><strong>91.6</strong></td><td><strong>49.5</strong></td><td><strong>48.9</strong></td><td class="good">exact, 3 × 64 tokens</td></tr>
+</table>
+<p><strong class="good">Committed win:</strong> the pure-Warp five-layer DFlash2 draft shares the target embedding and LM head, verifies seven proposals in the existing Qwen graph/state machinery, and adds no runtime dependency. Versus ordinary decode, speedups are <strong>2.26× / 1.70× / 1.89×</strong> for Q8 and <strong>3.58× / 2.21× / 2.44×</strong> for BF16 at 4k / 130k / maximum context. The NVFP4 4k result is within 15.7% of the matched EXL3+MTP result (127.1 tok/s).</p>
+<p class="muted">Accepted tok/s, 128 generated tokens. The 130k/249,856 rows use the established warmed sparse-cache protocol and exclude prefill; they isolate decode cost but are not long-document quality tests. Draft acceptance varies by generated path: NVFP4 3.89 / 2.17 / 2.97, Q8 3.27 / 2.38 / 2.61, BF16 4.38 / 2.45 / 2.94 accepted drafts per verification cycle. Official DFlash candidate selection matches the reference exactly; rollback/graph/numerical gates pass 168 tests.</p>
+</article>
+<article class="card full" style="margin-bottom:10px;border-color:#78c8a8;background:linear-gradient(135deg,#fff 0%,#edfbf5 100%)">
+<h2>Qwen native D256 decode + verifier · 8 September 2026 · 7a6a0de</h2>
+<p><strong class="good">Structural long-context win committed:</strong> one shared native SM80+ D256 GQA6 kernel raises NVFP4 target decode from 31.91 → <strong>40.92 tok/s at 130k (+28.2%)</strong> and 23.59 → <strong>33.54 at 250k (+42.2%)</strong>. This is now within 20% of EXL3 at both long-context checkpoints. MTP accepted throughput rises from 36.87 → <strong>53.24 at 130k (+44.4%)</strong> and 26.60 → <strong>44.30 at 250k (+66.5%)</strong>. At 4k, target is <strong>53.23</strong> and six-prompt MTP is <strong>72.91 tok/s</strong>. BF16/FP16 exact parity, multi-tile, partial-group, window fallback, graph, and Qwen batching gates pass <strong>142 tests</strong>. DFlash2 subsequently closed the 90 tok/s short-context milestone; see the current result above.</p>
+</article>
+<article class="card full" style="margin-bottom:10px;border-color:#9fd7c2;background:linear-gradient(135deg,#fff 0%,#f1fbf7 100%)">
+<h2>MR regression gate · 7 September 2026 · HEAD 1023690</h2>
+<div class="grid">
+<div class="metric"><span class="muted">Functional suite</span><strong class="good">1,652 passed</strong><span>1 optional fixture skipped</span></div>
+<div class="metric"><span class="muted">Qwen BF16 decode</span><strong class="good">24.52 / 11.86</strong><span>tok/s @4k / 250k · −0.05% / −0.19%</span></div>
+<div class="metric"><span class="muted">Qwen-Image B1</span><strong class="good">14.148 s</strong><span>1328² · 10 steps · +0.55%</span></div>
+<div class="metric"><span class="muted">Focused repair gate</span><strong class="good">47 passed</strong><span>Qwen · Q8 · NVFP4 · chat</span></div>
+</div>
+<ul>
+<li class="good"><strong>No material default-path regression:</strong> BF16 decode and exact Qwen-Image remain within 1% of their recorded runs. Qwen BF16 prefill improved from 836.3 to <strong>1,264.1 tok/s</strong> under the current matched harness.</li>
+<li><strong>Quantized variance:</strong> fresh Q8 is 749.7 prefill / 25.06 @4k / 11.86 @250k; native NVFP4 repeats at 966.7–978.8 prefill / 26.72–27.03 @4k / 12.24–12.40 @250k. These are within 5% of retained best points, while BF16 controls and image generation match, so no speculative kernel change was retained.</li>
+<li class="good"><strong>Regression found and fixed:</strong> opt-in Q8 loading had started passing one block-quantized recurrent projection to a floating-array cast. <code>bee910a</code> preserves its native Q8 representation; a real 27B load plus 4k/250k execution now succeeds.</li>
+<li class="good"><strong>Examples ready:</strong> <code>1023690</code> gives every runnable non-VAE example concise model/source/download guidance and useful help. The ready-made ONNX path is <code>onnx-community/Qwen3-8B-ONNX</code>; <code>qwen_chat.py</code> lists every tested Qwen, Muse, and Nemotron variant.</li>
+<li><strong>Test-oracle cleanup:</strong> exact array comparisons now honor relative tolerance, PyTorch references disable TF32 where Warp is an FP32 oracle, and untouched inactive BF16 KV storage is compared bitwise rather than interpreting arbitrary bytes as floating values.</li>
+</ul>
+</article>
+<article class="card full" style="margin-bottom:10px;border-color:#b9c8ef;background:linear-gradient(135deg,#fff 0%,#f4f7ff 100%)">
+<h2>Completed motion and SkinTokens integration</h2>
+<p><strong>Current route:</strong> run the official MIT-licensed ONNX components through the shared Warp runtime, force the known SOMA-30 skeleton prefix so TokenRig only predicts skin tokens, decode one reusable <code>RiggedMesh</code>, cache it in the platform-native warp-nn state directory, and pass it to the existing Kimodo HTML viewer. SkinTokens runs once per mesh; Kimodo motions then reuse the rig without reloading or duplicating either model.</p>
+<ul>
+<li class="good"><strong>Mesh selected:</strong> the pinned MakeHuman CC0 base body is installed locally; body-only loading yields 13,380 vertices and 26,756 triangles without helper clothes, teeth, eyes, or joint-marker geometry.</li>
+<li class="good"><strong>Viewer groundwork committed:</strong> <code>194d96b</code> adds reusable OBJ group selection/compaction and makes a supplied skinned mesh the default visible representation, with an optional Rig overlay.</li>
+<li><strong>Quality contract:</strong> preserve the exact forced SOMA-30 hierarchy, validate the official 54k conditioning sampler rather than assuming the current 8k export is equivalent, and support the official stochastic 10-beam policy before making a parity claim.</li>
+<li class="good"><strong>Combined workflow is wired:</strong> <code>examples/kimodo_skinned_chat.py</code> is a thin mode over the existing resident Kimodo chat. It uses MakeHuman's official CC0 base mesh, runs SkinTokens only on a cache miss, frees its inference state before loading Kimodo, retargets every generated SOMA-30 motion to that rig, and writes the existing mesh-capable standalone viewer.</li>
+<li class="good"><strong>Actual asset validated:</strong> the one-pass shared OBJ marker loader extracts a 13,380-vertex / 26,756-triangle body and 30 ordered joints. They encode to the exact 125-token forced skeleton prefix, preserve the parent hierarchy exactly, and incur only the expected 8-bit coordinate quantization (0.00767 maximum normalized-axis error); the final rig retains the exact marker locations.</li>
+<li class="warn"><strong>8k preview rejected:</strong> the first reduced checkpoint proved the plumbing but not the quality bar. Numerical inspection found no left/right column swap, yet outer hand/arm vertices carried roughly 11% erroneous leg/foot influence. That cached rig and screenshot are not retained as the finished result.</li>
+<li class="good"><strong>Viewer feedback fixed:</strong> MakeHuman assets now enter the shared meter convention (the chosen male measures 1.7304 m); grid cells are truly 1 m, the floor follows the animated sole level, two-frame checks start paused, mesh rotations use allocation-free quaternion interpolation instead of nearest-frame stepping, and the mesh material is matte light blue.</li>
+<li class="good"><strong>Male asset selected:</strong> the prior source was MakeHuman's androgynous base. The replacement applies MakeHuman's own CC0 young-adult male macro targets at its official equal-ethnicity defaults, changing all 13,380 body vertices while preserving topology and embedded joint markers.</li>
+<li class="good"><strong>54k quality parity:</strong> all five authoritative FP32 graphs now match official PyTorch closely: mesh MAE 2.74e-6/max 2.79e-5, VAE MAE 8.56e-7/max 1.41e-5, embedding bit-exact, decoder logits MAE 8.46e-6/max 4.64e-5 with identical top-10, and final skin weights MAE 2.49e-7/max 1.67e-6. The 2.2 GiB quality set is installed at <code>~/Models/warp-nn/SkinTokens/onnx-fp32-54k</code>; the old 8k set remains separate.</li>
+<li><strong>Measured precision decision:</strong> generic BF16 was rejected for final rig quality (decoder cosine 0.809; final-weight MAE 0.0675). FP32 stays authoritative. The fast native decoder may cast the same weights to BF16 only if real-prefix token/top-k validation passes; otherwise the one-time rigging step remains fully FP32.</li>
+<li class="good"><strong>Lean skin decoding:</strong> one dynamic graph serves B1 and B2; B2 is deterministic and reused in bounded captured chunks. B30 was correctly rejected after its attention workspace alone requested about 30 GiB. No duplicate batched graph or second weight copy is kept.</li>
+<li class="good"><strong>Final male rig validated:</strong> the authoritative 54k FP32 path produced a cached 13,380-vertex SOMA-30 rig with normalized weights (maximum sum error 1.79e-7). Real MakeHuman conditioning also gates the optional native BF16 decoder: logits cosine 0.999970, identical top-10 order, and about 1.9 ms per generated skin token.</li>
+<li class="good"><strong>Skinned motion visually accepted:</strong> retargeting now preserves Kimodo's decoded bone directions and separately maps the MakeHuman A-pose bind axes, so hands cannot silently swap or fold through the torso. Facial helper joints follow the head in MakeHuman bind space; stance and head-forward controls are exposed. Mesh and skeleton shadows both animate through one shared shader injection.</li>
+<li class="good"><strong>Clean checkpoints:</strong> <code>2855a08</code> adds reusable ONNX/geometry/causal infrastructure and removes duplicated TTS causal code; <code>556cda2</code> adds the complete SkinTokens-to-Kimodo workflow, converter, viewer, and semantic regressions. The affected-area gate passes <strong>112 tests</strong>.</li>
+</ul>
+<p><strong>Chosen route:</strong> reuse the proven Kimodo text-to-human-motion generator, bridge SOMA-30 to the LAFAN-22 contract, then run the public 21-joint dog decoder from PAN. This is the strongest practical checkpoint-backed route found: AniMo, Kirin, QuadFM, and MotionGlot are better direct research directions, but do not currently publish a usable pretrained inference checkpoint. PAN's model archive is only <strong>16.3 MiB</strong>; its much larger 870 MiB preprocessing archive will not be downloaded wholesale because only a few normalization and skeleton records are required.</p>
+<ul>
+<li class="good"><strong>Done:</strong> audit current quadruped generators, public weights, licenses, model sizes, and output skeleton contracts.</li>
+<li class="good"><strong>Assets done:</strong> installed only PAN's 11.0 MiB inference weights plus 332 KiB of reference BVH/statistics; the 870 MiB preprocessing archive was range-read rather than downloaded wholesale.</li>
+<li class="good"><strong>Backend done:</strong> compact Warp PAN encoder/decoder, CUDA graph replay, and reusable reflection-padding/linear-upsampling operators. Native output matches the official PyTorch graph at <strong>8.8e-7 relative L2</strong>.</li>
+<li class="good"><strong>Viewer reuse done:</strong> one topology-independent HTML writer now handles SOMA humans, PAN's 21-joint dog, zero-to-many contacts, optional skinned meshes, and skeleton-relative camera/render sizing.</li>
+<li class="good"><strong>Example implemented:</strong> <code>examples/kimodo_quadruped_chat.py</code> is a thin entry point over the resident Kimodo chat loop; <code>--help</code> and model-source documentation are present.</li>
+<li class="warn"><strong>Quadruped boundary:</strong> the experimental SOMA→PAN dog route is functional and substantially improved, but occasional stumbling remains. Further gait polishing is deliberately deprioritized behind official Kimodo feature coverage.</li>
+<li class="good"><strong>Paw stability:</strong> PAN's official block-height contact policy now drives compact analytic FABRIK rather than a PyTorch optimizer. It preserves limb lengths and keeps measured contacting-paw motion below <strong>0.3 μm/frame</strong> on the saved 150-frame quality clip. The revised viewer is open for visual review.</li>
+<li class="good"><strong>Kimodo controls:</strong> one dependency-free constraint builder composes start/end poses, arbitrary full-body keyframes, selected-joint positions/rotations, official hand/foot groups, sparse 2D waypoints, dense paths, intervals, and mixed constraints. Multi-prompt generation now uses the released overlap-conditioning/recentering strategy. The resident chat exposes these modes and saves reusable NPZ sources.</li>
+<li class="good"><strong>Constraint accuracy:</strong> real BF16 checkpoint validation reproduced both constrained endpoint skeletons and an arbitrary hand target with <strong>0 m rendered-position error</strong>. A mixed dense curved path stayed within <strong>1.27 mm</strong>; the remaining difference is BF16 storage precision.</li>
+<li class="good"><strong>Multiple variations:</strong> the existing batched denoiser now broadcasts one encoded prompt on-device and produces independently seeded samples without copying weights. A real B2 run returned distinct <code>(2, 8, 369)</code> motions; <code>--num-samples</code> and <code>/samples</code> expose B1–B16 in the resident example.</li>
+<li class="good"><strong>Measured Kimodo speedup:</strong> Nsight showed the old scalar residual LayerNorm consuming <strong>66.8%</strong> of warm denoising time. Replacing it with one reusable deterministic tiled reduction lowered a real 150-frame, 100-step checkpoint run from <strong>9.535 s to 3.064 s</strong>—<strong>3.11× faster</strong>, or 48.96 generated frames/s. BF16 comparison: 8.9e-8 mean absolute error, 0.0078125 max error, 99.995% exact values, cosine 0.99999994.</li>
+<li class="good"><strong>Validation and commits:</strong> the complete runtime passes <strong>508 tests</strong> with one optional fixture skipped. Clean checkpoints: <code>444a3de</code> audio-device fix, <code>6c34826</code> reusable ONNX/temporal operators, <code>b5cf90b</code> Kimodo controls/retargeting/mesh host workflows, and <code>24c6aec</code> tiled encoder normalization plus final SkinTokens ONNX shape support.</li>
+<li class="warn"><strong>Honest scope:</strong> the local SOMA-30 checkpoint covers the advertised generation/control modes. G1 and SMPL-X require their own checkpoints plus skeleton-specific decoding/export; they are not yet claimed. Foot-contact conditioning is trained by Kimodo but is also absent from the official demo/Python constraint API.</li>
+<li><strong>Post-optimization profile:</strong> attention is now the clear next limit at <strong>50.5%</strong> (1.673 s), followed by the existing tiled projections at 23.9% and 16.5%; residual LayerNorm is down to <strong>1.6%</strong>. Closing the remaining gap would require a substantial shared FlashAttention-style encoder change, not another small cleanup, so this is the deliberate lean stopping point.</li>
+<li><strong>Optimization rule:</strong> profile the measured dominant GPU stage, retain only simple shared wins with numerical/visual parity, and report cold compile/load separately from steady-state throughput.</li>
+<li><strong>Repository-wide example documentation:</strong> audit every example—LLM, omni, image, audio, motion, and utilities—so each executable has a useful <code>--help</code> (plus <code>/help</code> where interactive) and a top-of-file docstring naming the required model, its authoritative source, and practical download instructions.</li>
+</ul>
+<p><strong>SkinTokens side milestone:</strong> official checkpoints are downloaded and checksum-verified. Reusable rig IO, deterministic top-4 weights, LBS, clip blending, exact looping, SOMA retargeting, GLB/OBJ loading, official mesh normalization/surface sampling, token grammar, and dependency-free 8-NN skin transfer are committed; LBS matches the official code within <strong>4.77e-7 max error</strong>. All <strong>7,333</strong> official decoder nodes now plan and a real CUDA single-token forward completes with finite <code>(1, 1, 33036)</code> logits and 28 KV-cache outputs. No decoder operator is missing for that path. Remaining work is official numerical-parity validation and replacing the correctness-oriented generic MatMul before claiming fast end-to-end autoregressive skin generation.</p>
+</article>
+<div class="notice">
+<strong>Qwen-Image quality restored.</strong> A stale RMSNorm launch view caused later MMDiT blocks to write normalized Q/K into abandoned per-layer allocations while RoPE consumed shared scratch. Commit <code>d99bc12</code> fixes the binding with no runtime work; a real 1328² / 50-step mountain-flower generation is coherent and 35 focused tests pass.
+</div>
+<header>
+<div>
+<h1>warp-nn · runtime and training status</h1>
+<p class="muted">Fast owned runtime · Warp + NumPy · cuBLAS optional</p>
+</div>
+<div>
+<span class="pill">Real Muse + Qwen · 249k execution</span>
+<p class="muted">Inference figures retained below · deterministic training 1 Sep 2026 · HEAD 1023690 · dashboard uncommitted</p>
+</div>
+</header>
+<article class="card full">
+<h2>Qwen-Image-2512 · exact tensor-core attention + quality fix · d99bc12</h2>
+<div class="grid">
+<div class="metric">
+<span class="muted">Visual result</span>
+<strong class="good">Alpine flowers</strong>
+<span>1328² · 50 steps · exact VAE</span>
+</div>
+<div class="metric">
+<span class="muted">Warm 10-step result</span>
+<strong class="good">14.1 s</strong>
+<span>12.780 denoise + 1.292 VAE</span>
+</div>
+<div class="metric">
+<span class="muted">Official reference</span>
+<strong>19.5 s</strong>
+<span>10 steps · same GPU · room remains</span>
+</div>
+<div class="metric">
+<span class="muted">Attention regression</span>
+<strong>64 passed</strong>
+<span>cross-model + fallback gate</span>
+</div>
+</div>
+<ul>
+<li class="good">
+<strong>Text-to-image works:</strong> official safetensors text encoder, 60-layer MMDiT, flow scheduler, and exact untiled VAE run end to end without a PyTorch or Diffusers runtime dependency. Warp performs neural tensor compute; NumPy is limited to tokenizer/control data, schedule construction, and the final host RGB array.</li>
+<li>
+<strong>Correctness root causes fixed:</strong> Warp reproduces the official BF16 timestep contract, and shared layer scratch now rebinds both the RMSNorm result tensor and its cached 2D launch view. Previously, later MMDiT blocks wrote normalized Q/K into abandoned allocations while RoPE read stale scratch, causing the leather-like collapse. A real 50-step result is now semantic.</li>
+<li>
+<strong>Shared exact Flash-style attention:</strong> reusable BF16/FP16 tensor-core online softmax improved the matched two-step Warp benchmark from 165.8 to 19.4 seconds. It is exact full attention—no token approximation or compression. Versus the scalar BF16 oracle at 1,025 tokens, MAE is 6.33e-6 and max error 1.22e-4.</li>
+<li>
+<strong>Independent oracles:</strong> token IDs match official exactly; real prompt embedding cosine is ≥0.99982; identical-latent VAE comparison stays near the official BF16 result at relative L2 0.55%. The failed pre-fix 50-step image is not counted as a quality result.</li>
+<li class="good">
+<strong>Wide-head VAE speedup:</strong> the same shared factory now selects an 8×16 tile for width-512 attention. The 27,556-token VAE attention falls from 1.435 to <strong>0.167 s</strong> (8.6×), reducing complete VAE GPU time from about 2.4 to <strong>1.12 s</strong>, with no model-specific kernel copy.</li>
+<li class="good">
+<strong>Resident interactive pipeline:</strong> retaining the 16 GiB prompt encoder and 39 GiB transformer weights removes costly stage teardown and reloads without changing image math. At 1328² / 2 steps, the measured second request falls to <strong>12.6 s</strong> (prompt 0.034 s, denoise 11.33 s, VAE 1.20 s), versus roughly 33 s for a comparable staged warm-cache request. Use <code>--no-resident</code> on memory-limited GPUs.</li>
+<li class="good">
+<strong>Multiple images per prompt:</strong> one shared B1-B8 path broadcasts one prompt encoding, uses independently reproducible per-image seeds, batches the complete MMDiT/CFG/scheduler, and reuses one exact B1 VAE plan sequentially to bound memory. The interactive default is four candidates and <code>/num-images N</code> changes it live. Matched warm 1328² / 10-step totals are B1 14.47 s, B2 29.16 s, and B4 59.69 s; this is a selection workflow, not an LLM-style throughput multiplier, because single-image diffusion already saturates compute.</li>
+<li class="good">
+<strong>Profile-guided occupancy win:</strong> launching the same exact shared attention body with 256 threads doubles active warps in its single resident block. Production attention improves <strong>33.3 → 26.9 ms/layer</strong> (19.2%), and a complete 60-layer transformer replay improves <strong>2.241 → 1.999 s</strong> (10.8%). No weights, tile math, precision, or output semantics changed; 40 focused tests pass.</li>
+<li class="good">
+<strong>Native exact attention:</strong> one reusable SM80+ specialization handles BF16/FP16 D128 full, cross, GQA, batched, masked, and symmetric-sliding attention. Eight warps share K/V tiles, use MMA tensor cores, and retain FP32 online-softmax/output accumulation. Production Qwen attention falls <strong>26.9 → 2.84 ms/layer</strong> (9.5×) and a 60-layer transformer replay <strong>1.999 → 0.596 s</strong> (3.35×).</li>
+<li class="good">
+<strong>End-to-end payoff:</strong> a warm resident 1328² / 10-step run measures <strong>12.780 s denoise + 1.292 s exact VAE = 14.071 s</strong>, with a warm prompt at about 0.035 s. The previous resident two-step denoise was 11.33 s; the same benchmark is now 3.134 s. This closes and slightly reverses the retained 19.5 s official-reference gap on this GPU.</li>
+<li>
+<strong>Quality gate:</strong> attention remains mathematically exact; only BF16 reduction order changes. A fixed-seed 10-step native/fallback image comparison measured 1.04/255 pixel MAE and 44.0 dB PSNR (latent cosine 0.999894). The final real-weight 60-layer comparison has cosine 0.9999869 and relative L2 0.447%. No compression or approximate attention is used.</li>
+<li>
+<strong>Clean shared boundary:</strong> D80 Nemotron vision and D512 Qwen VAE stay on the existing universal implementation; no model-specific copies were added. A real XL-SFT ACE-Step generation completes through the shared native path, while 64 focused cross-model tests pass and one opt-in large OCR fixture skips. The exact two-pass prototype regressed to 39.5–45.5 ms and was discarded.</li>
+</ul>
+</article>
+<article class="card full">
+<h2>ACE-Step 1.5 · audited high-quality XL-SFT text-to-music · c67c01e</h2>
+<div class="grid">
+<div class="metric">
+<span class="muted">Top local DiT</span>
+<strong class="good">XL-SFT</strong>
+<span>19 GiB checkpoint · native Warp</span>
+</div>
+<div class="metric">
+<span class="muted">45 s / 50 steps</span>
+<strong>23.5 s</strong>
+<span>1.9× real time · includes 4B planner</span>
+</div>
+<div class="metric">
+<span class="muted">Guidance</span>
+<strong class="good">APG exact</strong>
+<span>per-channel oracle ≤ 1e-6</span>
+</div>
+<div class="metric">
+<span class="muted">Runtime gate</span>
+<strong>431 passed</strong>
+<span>full runtime suite · 10.4 s warm</span>
+</div>
+</div>
+<ul>
+<li class="good">
+<strong>Official high-quality path works:</strong> the sharded XL-SFT checkpoint, Qwen3 embedding model, downloaded 4B 5 Hz composition planner, semantic-code detokenizer, 50-step shift-1 Euler/APG denoising, and exact Oobleck VAE run end to end through Warp + NumPy without PyTorch.</li>
+<li>
+<strong>Exact checkpoint guidance:</strong> conditional and learned-null rows share one weight set in a batch-two graph. Deterministic APG momentum, per-channel time-axis norm clipping, orthogonal projection, and Euler update remain on GPU; the permanent NumPy oracle agrees at 1e-6.</li>
+<li>
+<strong>Planner parity and variation:</strong> Phase 1 validates and canonicalizes the official metadata schema with one retry; Phase 2 uses official 64k-vocabulary CFG sampling at five codes/second. Warp-NN intentionally defaults LM-code influence to 0.6 rather than official 1.0: the strongest unrelated one-second-window correlation fell from 0.997 to 0.178 at 30 steps, eliminating the pathological repeated loop while preserving planner structure.</li>
+<li class="good">
+<strong>Thorough checkpoint audit:</strong> every required DiT, condition-encoder, semantic-detokenizer, and VAE tensor resolves. The only 30 unused tensors are the source-audio encoder, which is not part of text-to-music. Semantic hints crop/pad like the official runtime, planner caption/metadata reach the DiT, and output peak limiting matches the reference.</li>
+<li>
+<strong>Final audit sample:</strong> <code>/tmp/ace-xl-audited-50step-eurodance-45s.wav</code>. Maximum distinct-window correlation is 0.328 (p99 0.198), far below loop-like repetition. Musical taste still requires listening judgment; no waveform statistic can certify it.</li>
+<li>
+<strong>Performance profile:</strong> <code>/tmp/warp_nn_ace_xl_50_profile.nsys-rep</code>. A one-shot run is dominated by loading roughly 29.3 GB of weights and planner synchronization, not DiT arithmetic. A pinned-loader prototype regressed 23.5 → 29.2 s and a bit-identical GPU CFG fusion reduced copy calls but not wall time; both were removed. Keeping one loaded pipeline resident is the large clean win.</li>
+<li>
+<strong>Scope boundary:</strong> high-quality XL-SFT text-to-music is complete. Optional editing/product modes are not claimed: cover/source-audio tokenization, repaint/retake/flow-edit, Heun/SDE/ADG, LoRA, multi-reference timbre, tiled low-memory VAE, and automatic candidate scoring/reranking.</li>
+</ul>
+</article>
+<article class="card full">
+<h2>Qwen3.8 27B NVFP4 · native SM120 quality + throughput</h2>
+<div class="grid">
+<div class="metric">
+<span class="muted">Model result</span>
+<strong class="good">Coherent</strong>
+<span>Same “Hello” top token · coherent greeting</span>
+</div>
+<div class="metric">
+<span class="muted">Logits vs BF16</span>
+<strong>cos .97948</strong>
+<span>relative L2 .2054</span>
+</div>
+<div class="metric">
+<span class="muted">Loaded footprint</span>
+<strong>18.51 GiB</strong>
+<span>2.88 s model load</span>
+</div>
+<div class="metric">
+<span class="muted">Validation</span>
+<strong>156 focused</strong>
+<span>418 broad · one NaN-comparison flake passed isolated</span>
+</div>
+</div>
+<ul>
+<li>
+<strong>Exact checkpoint representation:</strong> block-16 E2M1 values with UE4M3 block scales and the checkpoint FP32 tensor scale; no persistent dequantized weight copy.</li>
+<li>
+<strong>Two-level activation scaling:</strong> a deterministic FP32 row scale prevents small real activations from disappearing before block quantization; the underflow-sensitive relative error improves <strong>.2791 → .0675</strong>.</li>
+<li class="good">
+<strong>Performance is now a measured win:</strong> warm prefill1024 with chunk256 is <strong>948.4 tok/s</strong> versus BF16 <strong>836.3</strong> and Q8 <strong>781.0</strong>; decode reaches <strong>27.68 tok/s at 4k</strong> and <strong>12.80 at 250k</strong>, versus BF16 24.53 / 11.88 and Q8 25.94 / 12.36.</li>
+<li>
+<strong>Retained schedules:</strong> prefill shares staged K256 weight tiles across four M16 warps; underoccupied long-K decode uses an eight-way deterministic intra-block split. The dominant split projection is bit-identical to unsplit BF16 output: relative L2 0, max absolute error 0.</li>
+<li>
+<strong>Clean boundary:</strong> selecting an NVFP4 checkpoint opts into the native SM120-only path; existing BF16/Q8 and older-GPU paths are unchanged. The unfinished, uncompetitive W4A16 prototype was removed.</li>
+</ul>
+</article>
+<article class="card full">
+<h2>Deterministic training · completed</h2>
+<ul>
+<li class="good">
+<strong>Bitwise trajectories:</strong> independent direct and CUDA-graph runs now match after every update for both Qwen and Muse, including ordinary steps and valid-token-normalized gradient accumulation. The guarantee is intentionally scoped to the same GPU, driver, Warp version, backend, seed, and batch order.</li>
+<li class="good">
+<strong>No floating atomic reductions:</strong> RMS normalization, CPU GQA reference paths, and odd/tiny Gated Delta geometries use fixed-order, unique-writer reduction trees. Production Qwen/Muse Gated Delta retains the same workspace layout and launch count.</li>
+<li class="good">
+<strong>Exact resume:</strong> a separate deterministic safetensors training-state checkpoint stores FP32 masters, AdamW moments and step, optimizer fingerprint, parameter dtypes, base identity, and Warp/cuBLAS backend. Restore validates before mutation, preserves fixed buffer pointers and captured graphs, and resumes bitwise when the caller preserves data order. Portable adapter export remains compact and unchanged.</li>
+<li class="good">
+<strong>Deterministic clipping:</strong> opt-in global gradient-norm clipping shares normalization and finite checking with a fixed <code>tile_sum</code> tree. It costs only 0.020 ms on a 16M-parameter microbenchmark, but measured +1.6% on Muse end-to-end, so quality-sensitive clipping is available without silently taxing the default path.</li>
+<li class="good">
+<strong>No throughput regression:</strong> real Qwen 27B BF16 pure-Warp B1×64 measured <strong>217.54 ms/step · 294.2 tok/s</strong> after the cleanup versus the prior adjacent 219.30 ms baseline. Warp grid-stride launching is already enabled by default; explicit reduction-grid capping was not added because current adapter partial grids are below the useful cap.</li>
+<li class="good">
+<strong>Validation:</strong> training passes <strong>135/135</strong>, runtime passes <strong>395/395</strong>, and Ruff is clean. Latest checkpoint: <code>9b9ff49</code> · deterministic trajectories, reductions, clipping, and exact resume.</li>
+</ul>
+</article>
+<div class="card" style="margin-bottom:10px">
+<strong>Split-K MMA profile and retained fixes</strong>
+<p>The real 64×5120×17408 kernel takes 182.98 µs under Nsight Compute: 1.29 TB/s, 75.7% DRAM throughput, 24.3% compute, 63.7% achieved occupancy, and 80.7% scheduler cycles with no eligible warp. CTA barriers account for 41.2% of issue latency; global accesses have 25% excessive sectors and shared accesses 32% excessive wavefronts. Commit <code>b81c3f8</code> replaces eight scalar FP32 fragment writes with four aligned float2 stores: the profiled projection improves 2.74%, Qwen end-to-end 2.2–3.0%, and Muse 2.55%, with bit-identical outputs. Commit <code>8c39442</code> then doubles only the deterministic split-K MMA pipeline depth from K32 to K64 inside the existing shared factory: dominant projections improve 4.3–39.6%, Qwen end-to-end improves another 4.8%, and Muse 11.5%. Direct/inference GEMMs remain unchanged.</p>
+</div>
+<div class="grid">
+<div class="card metric">
+<span class="muted">Muse prefill · pure Warp</span>
+<strong>1,446.2 tok/s</strong>
+<span class="good">4k · chunk1024 · warm</span>
+</div>
+<div class="card metric">
+<span class="muted">Qwen prefill · pure Warp</span>
+<strong>836.3 tok/s</strong>
+<span class="good">1k · chunk256 · warm</span>
+</div>
+<div class="card metric">
+<span class="muted">Muse decode · 249k YaRN</span>
+<strong>19.88 tok/s</strong>
+<span class="good">56.9 GiB device</span>
+</div>
+<div class="card metric">
+<span class="muted">Qwen decode · 249k</span>
+<strong>11.88 tok/s</strong>
+<span class="good">68.0 GiB device @250k</span>
+</div>
+</div>
+<section class="grid">
+<article class="card span2">
+<h2>Latest retained speedups</h2>
+<p>Shared SM80+ MMA paths run inside existing CUDA graphs. No cuBLAS, PyTorch, dequantized copy, or model-specific shape table.</p>
+<ul>
+<li>
+<strong>Q8 Qwen prefill:</strong> 115.5 → 781.0 tok/s <span class="good">(6.76×)</span>; same greedy token</li>
+<li>
+<strong>NVFP4 Qwen:</strong> 948.4 prefill; 27.68 decode at 4k / 12.80 at 250k; same coherent greedy output</li>
+<li>
+<strong>BF16 Muse:</strong> 814.7 → 1,446.2 tok/s <span class="good">(+77.5%)</span>
+</li>
+<li>
+<strong>BF16 Qwen:</strong> 571.8 → 836.3 tok/s <span class="good">(+46.3%)</span>
+</li>
+<li>Q8 uses signed INT8 tensor cores for prefill; grouped DP4A decode reaches <strong>25.94 tok/s @4k</strong> and <strong>12.36 @249k</strong>
+</li>
+<li>Runtime <strong>216/216</strong>; FP16/BF16 quantized-reference tests pass</li>
+</ul>
+</article>
+<article class="card span2">
+<h2>Format-neutral opt-in Q8 · real models</h2>
+<ul>
+<li>
+<strong>Muse BF16→Q8:</strong> 416 projections in 6.56 s; 36.31 GiB device / 3.11 GiB host peak</li>
+<li>Muse: <strong>1,413.3 prefill tok/s</strong>; decode 26.00 @4k / 22.90 @131k</li>
+<li>
+<strong>Qwen BF16→Q8:</strong> 496 projections in 36.78 s; 50.03 GiB device / 2.49 GiB host peak</li>
+<li>Qwen: <strong>781.0 prefill tok/s</strong>; decode 25.94 @4k / 12.36 @249k</li>
+<li>Embedding + LM head stay BF16; sequential largest-first conversion bounds transient memory</li>
+<li>Shared loader works for GGUF and safetensors; no external converter or extra runtime dependency</li>
+<li>Sibling projections share one graph-captured activation quantization: Muse +4.2% prefill and −1.53 GiB plan/device use</li>
+</ul>
+</article>
+<article class="card full">
+<h2>Muse BF16 · suffix1024 @100k · pre-H16 bottleneck trace</h2>
+<div class="stack">
+<span style="width:86.2%;background:#168aad">
+</span>
+<span style="width:8.8%;background:#315acb">
+</span>
+<span style="width:3.6%;background:#4775df">
+</span>
+<span style="width:.6%;background:#7559c7">
+</span>
+<span style="width:.3%;background:#52b788">
+</span>
+<span style="width:.2%;background:#9674d6">
+</span>
+<span style="width:.1%;background:#e9b949">
+</span>
+<span style="width:.1%;background:#d65a76">
+</span>
+<span style="width:.01%;background:#3aa6a0">
+</span>
+<span style="width:.01%;background:#e1844b">
+</span>
+<span style="width:.08%;background:#a2acba">
+</span>
+</div>
+<div class="legend">
+<span>
+<i style="background:#168aad">
+</i>Attention partial <b>86.2%</b>
+</span>
+<span>
+<i style="background:#315acb">
+</i>Expansion <b>8.8%</b>
+</span>
+<span>
+<i style="background:#4775df">
+</i>Square/down <b>3.6%</b>
+</span>
+<span>
+<i style="background:#7559c7">
+</i>Small MMA <b>0.6%</b>
+</span>
+<span>
+<i style="background:#52b788">
+</i>Attention reduce <b>0.3%</b>
+</span>
+<span>
+<i style="background:#9674d6">
+</i>SwiGLU <b>0.2%</b>
+</span>
+<span>
+<i style="background:#e9b949">
+</i>RMS <b>0.1%</b>
+</span>
+<span>
+<i style="background:#a2acba">
+</i>Other <b>0.2%</b>
+</span>
+</div>
+<p class="muted">Measured baseline graph replay: <strong>3.555 s / 288.1 tok/s</strong>; retained H16 geometry is 3.455 s / 296.4 tok/s. The 13 full-attention layers alone use ~2.79 s (79% total); 39 sliding layers ~0.25 s. Dominant partial kernel: 238 registers, 70.5 KiB dynamic shared. <code>/tmp/muse-suffix100k-current.nsys-rep</code>.</p>
+</article>
+<article class="card full">
+<h2>Qwen native Q8 · last profiled distribution</h2>
+<div class="stack">
+<span style="width:46%;background:#315acb">
+</span>
+<span style="width:37.6%;background:#168aad">
+</span>
+<span style="width:6%;background:#52b788">
+</span>
+<span style="width:4.9%;background:#7559c7">
+</span>
+<span style="width:3.8%;background:#e9b949">
+</span>
+<span style="width:1.7%;background:#a2acba">
+</span>
+</div>
+<div class="legend">
+<span>
+<i style="background:#315acb">
+</i>Q8 tensor MMA <b>46.0%</b>
+</span>
+<span>
+<i style="background:#168aad">
+</i>Linear attention <b>37.6%</b>
+</span>
+<span>
+<i style="background:#52b788">
+</i>Softmax attention <b>6.0%</b>
+</span>
+<span>
+<i style="background:#7559c7">
+</i>DP4A tails <b>4.9%</b>
+</span>
+<span>
+<i style="background:#e9b949">
+</i>Activation Q8 <b>3.8%</b>
+</span>
+<span>
+<i style="background:#a2acba">
+</i>Rest <b>1.7%</b>
+</span>
+</div>
+<p class="muted">
+<strong>738.1 tok/s</strong>, up from 115.5 tok/s DP4A and 508.6 tok/s first tensor path. Pipelined tensor MMA: 0.638 s / 1,600 calls. <code>/tmp/qwen-q8-async-nodes.nsys-rep</code>.</p>
+<p>
+<strong>Qwen Q8 decode · 4k</strong>
+</p>
+<div class="stack">
+<span style="width:46.9%;background:#315acb">
+</span>
+<span style="width:35.6%;background:#7559c7">
+</span>
+<span style="width:4.7%;background:#52b788">
+</span>
+<span style="width:5.1%;background:#168aad">
+</span>
+<span style="width:2.9%;background:#9674d6">
+</span>
+<span style="width:1.2%;background:#3aa6a0">
+</span>
+<span style="width:1.3%;background:#e9b949">
+</span>
+<span style="width:2.3%;background:#a2acba">
+</span>
+</div>
+<div class="legend">
+<span>
+<i style="background:#315acb">
+</i>Native grouped Q8 · O2 <b>46.9%</b>
+</span>
+<span>
+<i style="background:#7559c7">
+</i>Native grouped Q8 · O1 <b>35.6%</b>
+</span>
+<span>
+<i style="background:#52b788">
+</i>Softmax attention <b>4.7%</b>
+</span>
+<span>
+<i style="background:#168aad">
+</i>Linear attention <b>5.1%</b>
+</span>
+<span>
+<i style="background:#9674d6">
+</i>RMS residual <b>2.9%</b>
+</span>
+<span>
+<i style="background:#3aa6a0">
+</i>Attention reduce <b>1.2%</b>
+</span>
+<span>
+<i style="background:#e9b949">
+</i>Activation Q8 <b>1.3%</b>
+</span>
+<span>
+<i style="background:#a2acba">
+</i>Rest <b>2.3%</b>
+</span>
+</div>
+<p class="muted">Decode: <strong>17.39 → 25.17 tok/s @4k</strong>; 9.77 → 11.91 @249k. Both wide and narrow projections now use the same grouped native factory. 40 registers, zero local memory. <code>/tmp/qwen-q8-native-o1o2-decode4k.nsys-rep</code>.</p>
+</article>
+<article class="card span2">
+<h2>Long context and quality</h2>
+<ul>
+<li>Muse official/native limit: <strong>131,072</strong>
+</li>
+<li>YaRN is explicit opt-in; factor 2 permits up to 262,144</li>
+<li>Real 131,100-token chat retrieved the beginning needle exactly: <strong>ORCHID-COMET-7429</strong>
+</li>
+<li>Real 249k cache/decode completed without memory growth or OOM</li>
+<li class="warn">One needle pass is encouraging, not proof of universal 250k quality</li>
+<li>Qwen advertises native 262,144; no YaRN required at 250k</li>
+</ul>
+</article>
+<article class="card span2">
+<h2>Backend decode · current HEAD</h2>
+<table class="table">
+<tr>
+<th>Model / backend</th>
+<th>4k</th>
+<th>~250k</th>
+</tr>
+<tr>
+<td>
+<span class="tag">Muse · Warp BF16</span>
+</td>
+<td>25.11</td>
+<td>19.88</td>
+</tr>
+<tr>
+<td>
+<span class="tag opt">Muse · cuBLAS</span>
+</td>
+<td>24.57</td>
+<td>19.88</td>
+</tr>
+<tr>
+<td>
+<span class="tag">Qwen · Warp BF16</span>
+</td>
+<td>24.53</td>
+<td>11.88</td>
+</tr>
+<tr>
+<td>
+<span class="tag opt">Qwen · cuBLAS</span>
+</td>
+<td>24.89</td>
+<td>11.95</td>
+</tr>
+<tr>
+<td>
+<span class="tag exp">Qwen · Warp Q8 · BF16 I/O</span>
+</td>
+<td>
+<strong>25.94</strong>
+</td>
+<td>
+<strong>12.36</strong>
+</td>
+</tr>
+<tr>
+<td>
+<span class="tag exp">Qwen · Warp NVFP4 · native SM120</span>
+</td>
+<td>
+<strong>27.68</strong>
+</td>
+<td>
+<strong>12.80</strong>
+</td>
+</tr>
+</table>
+<p class="muted">tok/s. NVFP4 uses 12 warmed sparse-cache decode steps on the HEAD <code>09e3d08</code>; retained BF16/Q8 values use the adjacent 249k pass. These isolate decode at the stated cache position and do not include prefill. Quantized formats remain opt-in; BF16 is default. Muse values were not rerun.</p>
+</article>
+<article class="card span2">
+<h2>Correctness and architecture</h2>
+<ul>
+<li>GGUF and safetensors; no PyTorch/Triton runtime dependency</li>
+<li>Reusable CUDA graphs with stable upfront buffers</li>
+<li>Grouped attention reuses K/V across heads and suffix rows</li>
+<li>Default top-k avoids full-vocabulary host transfers</li>
+<li>Q8_0 is graph-safe and opt-in; BF16 I/O preserves quality</li>
+<li>Muse logit cosine 0.999972–0.999984; relative L2 0.63–0.79%; next token 4/4</li>
+</ul>
+</article>
+<article class="card full">
+<h2>Native continuous batching · Qwen + Muse B8</h2>
+<ul>
+<li>Opt-in widths <strong>1/2/4/8</strong>; one shared weight set, bounded per-slot KV/conv/recurrent state; default width 1 remains the original path</li>
+<li>Identity B8 and compact B2/B4 reuse the same kernel factories; factory-time mapping specialization removes the slot lookup entirely on the identity path</li>
+<li>Real 5120×17408 projection: B4 0.1144 ms; B8 <strong>0.1152 ms</strong>; cuBLAS B8 0.1199 ms</li>
+<li>
+<strong>Muse adaptive core:</strong> position 128 B1 25.67, B2 50.90, B4 97.66, B8 <strong>180.50 aggregate tok/s</strong>; position 4095: 25.47, 49.70, 93.56, <strong>167.47</strong>
+</li>
+<li>
+<strong>Muse endpoint:</strong> C1 23.38, C2 43.64, C4 69.45, C8 <strong>117.22 aggregate tok/s</strong> — 5.01× C1; 55,498 MiB peak</li>
+<li>
+<strong>Qwen adaptive core:</strong> position 128: B1 25.42, B2 47.80, B4 89.49, B8 <strong>157.78 aggregate tok/s</strong>; at position 4095: 24.93, 46.19, 83.74, <strong>140.29</strong>
+</li>
+<li>Warmed adaptive B8 endpoint: C1 23.67; C2 43.52; C4 72.94; C8 <strong>121.57 aggregate tok/s</strong> — 5.14× C1; no lazy-compile latency outliers</li>
+<li>Peak memory <strong>59,252 MiB</strong>. One B8 persistent state allocation is shared by every width; compact B2/B4 workspaces add only 192 MiB after B1 warmup. Dedicated B4 scored 76.10 vs adaptive C4 72.94 on this short request test, while both measured 44.4 ms median inter-token latency and direct B4 decode differs by only 0.4%; the endpoint gap is prompt/TTFT overhead</li>
+<li>All enabled multi-request graphs are prepared before serving; incremental prefill, retained-prefix continuation, B1 fast path, cancellation/backpressure, tools/reasoning and memory preflight remain shared</li>
+<li>Muse and Qwen logits match sequential execution; full and circular KV caches, non-contiguous mapping, inactive state, graph replay, and immediate graph cleanup validated; final suite <strong>149 passed</strong>
+</li>
+</ul>
+</article>
+<article class="card full">
+<h2>GPU-first LoRA/SFT training · current implementation boundary</h2>
+<ul>
+<li class="good">
+<strong>Implemented:</strong> dependency-free Warp/NumPy LoRA adapters, FP32-master AdamW, safetensors checkpoints, tensor-core Linear/LoRA forward and backward, Flash-style GQA backward, and Qwen Gated Delta backward</li>
+<li class="good">
+<strong>Exact model construction:</strong> canonical runtime weights build Qwen mixed full-attention/Gated-Delta stacks and Muse sliding/full-attention stacks through one shared embedding→stack→head→optimizer plan</li>
+<li class="good">
+<strong>Direct model loading:</strong> unquantized Qwen and Muse GGUF checkpoints load straight into training plans without inference caches or duplicated projection weights; small GGUF FP32 norm/state tensors get compact one-time BF16 mirrors</li>
+<li class="good">
+<strong>Trainer and checkpoints:</strong> stable SFT batch buffers, whole-step CUDA graph capture, adapter save/restore, and optimizer-state reset are exposed through the reusable <code>LoRATrainer</code>
+</li>
+<li class="good">
+<strong>State-of-the-art batch semantics:</strong> ordinary padded B1/B2/B4 already shares one weight set and isolates attention/recurrent state by row; exact valid-token-normalized gradient accumulation now supports separate CUDA graphs for microbatch forward/backward and AdamW update. Qwen pure Warp scales 286.2 → 340.1 → <strong>400.0 tok/s</strong> at B1/B2/B4; B4 uses 72.34 GiB. Four accumulated B1 microbatches process 285.0 tok/s near the 55.5 GiB B1 footprint, making it the memory/effective-batch option rather than the throughput option.</li>
+<li class="good">
+<strong>Exact packed SFT:</strong> deterministic best-fit collation packs multiple short examples into fixed rows with local positions and explicit <code>[start,end)</code> token bounds. Tensor-core Flash GQA masks and skips foreign segments in forward/dQ/dK/dV; Qwen convolution and chunkwise tensor-core Gated Delta reset at every boundary in forward and backward. Independent isolated-example oracles cover tile/chunk-crossing boundaries and every gradient. Ordinary batches remain separately compiled static specializations.</li>
+<li class="good">
+<strong>Real packed throughput:</strong> four 16-token examples in one 64-token row reached <strong>516.7 tok/s</strong> on Muse versus the adjacent 467.7 tok/s baseline (<strong>+10.5%</strong>) at the same 57.09 GiB. Qwen now reaches <strong>307.4 tok/s</strong> versus the adjacent ordinary-row 291.6 tok/s (<strong>+5.4%</strong>) at the same 57.03 GiB; replacing inner triangular boundary predicates with exact segment-local loop bounds improved the packed step from 214.91 to <strong>208.19 ms</strong> without another kernel variant.</li>
+<li class="good">
+<strong>Real 27B quality gate:</strong> on six packed correction examples, three held-out paraphrases, and three unrelated controls, 64 captured Qwen steps at <code>1e-4</code> moved loss 8.791→0.000110 (train), 8.994→3.174 (held-out), and 9.696→2.509 (controls). At <code>1e-3</code>, controls instead degraded to 15.619 despite fitting train loss. The high-level LoRA default is therefore <code>1e-4</code>; explicit optimizer options still override it. A 58.5 MB safetensors adapter restored all three losses exactly.</li>
+<li class="good">
+<strong>Graph-safe optimizer schedule:</strong> optional linear warmup plus clamped cosine decay is computed from the device step counter inside the existing captured AdamW preparation launch. It adds one fixed FP32 scalar, advances only on successful updates, works with accumulated microbatches, and leaves the default constant-rate path at 219.30 ms versus the adjacent 219.48 ms Qwen control (no measurable regression).</li>
+<li class="good">
+<strong>Numerical stability:</strong> RMS reductions use deterministic <code>tile_sum</code>; Gated Delta backward uses 16-token FP32 checkpoints and reuses the shared state workspace for fixed-order gradient partials, eliminating both inverse-decay reconstruction and production-path atomic merges</li>
+<li class="good">
+<strong>Real Qwen 27B BF16 / pure Warp:</strong> batch 1 × sequence 64 × rank 2 completes 20 captured updates at <strong>223.65 ms/step · 286.16 processed tok/s</strong>, <strong>24.6% faster</strong> than the retained 296.69 ms checkpoint; the adjacent cuBLAS control is 212.40 ms, leaving a <strong>5.3%</strong> backend gap while loss converges to 0.00043</li>
+<li class="good">
+<strong>Real Muse 30B BF16 / pure Warp:</strong> the same geometry completes 20/20 captured updates at <strong>134.38 ms/step · 476.26 processed tok/s</strong>, <strong>32.7% faster</strong> than the retained 199.78 ms checkpoint; the adjacent cuBLAS control is 122.14 ms, leaving a <strong>10.0%</strong> backend gap</li>
+<li class="good">
+<strong>Measured memory:</strong> Qwen occupied <strong>55.50 GiB</strong> and Muse <strong>55.55 GiB</strong> on RTX PRO 6000 Blackwell; rank-2 split-K adds only a small fixed FP32 workspace</li>
+<li class="good">
+<strong>Tensor-core quality gate:</strong> rank-2 split-K worst relative L2 error is <strong>2.36e-7</strong>; shared pipelined forward and no-copy regular-right backward have cuBLAS-class BF16 error (worst measured relative L2 <strong>0.00268</strong>); base-Linear split-K stays below <strong>0.006</strong> relative L2 in the permanent graph-replay gate and matches the unsplit BF16 envelope on the dominant real shapes; the new 64×16 path is <strong>4.74×</strong> faster than the tiled fallback at relative L2 <strong>0.000327</strong>, and the 32-step Qwen gate converged <strong>12.776325 → 0.000317</strong> versus cuBLAS <strong>12.838000 → 0.000343</strong>
+</li>
+<li class="good">
+<strong>Gradient evidence:</strong> independent central differences cover composed Qwen linear/full-attention/MLP and Muse attention/MLP routes; captured and uncaptured optimizer runs converge in the tested direction</li>
+<li class="good">
+<strong>Correctness:</strong> training passes <strong>124/124</strong> and the shared inference runtime passes <strong>395/395</strong> on RTX PRO 6000 Blackwell (sm_120), including both native right-operand layouts, exact deterministic replay, and full-step CUDA graphs</li>
+<li class="good">
+<strong>Startup/test gate:</strong> individual native specializations compile cold in <strong>71–217 ms</strong> and load cached in about <strong>0.25 ms</strong>; warm graph preparation is <strong>0.50–0.67 s</strong>. A source-invalidated Muse graph took <strong>9.9 s</strong> once, so cold training compilation remains an explicit optimization target. The relevant suite is <strong>124/124 in 4.39 s warm</strong> (65.5 s after broad source invalidation); the new focused split-K correctness/graph test completes in <strong>0.91 s</strong> against a disposable empty cache</li>
+<li class="warn">
+<strong>Still missing:</strong> longer real-data quality evaluation, lower cold compilation time for the opt-in packed specializations, broader packed-length throughput measurements, and further tuning of the now-balanced Linear/Gated-Delta costs</li>
+<li>
+<strong>Post-split-K trace:</strong> large native Linear projections total 42.8%, Gated Delta reverse 29.2%, and state materialization 9.8%. That recurrent pair is the largest absolute non-GEMM target; closing the backend gap specifically requires improving the shared MMA kernel body, not accumulating dispatch variants</li>
+<li>
+<strong>GEMM dispatch audit:</strong> A generated 64×128 tile lost on every real Qwen/Muse geometry. Two aspect-ratio policies were rejected: the broad policy gained only 0.37% on Muse and regressed Qwen ~1.35%; the compact policy gained ~1.1% on Muse but regressed Qwen ~1.9%. No extra variant or selector complexity was retained. A deterministic four-group intra-CTA split-K prototype was also rejected: despite worst relative L2 1.50e-4, its shared-memory occupancy cost made it 14–53% slower (transposed) and 44–53% slower (regular-right); the entire mode was removed.</li>
+<li class="good">
+<strong>GEMM factory cleanup:</strong> direct/split native output now shares one factory and low-precision/FP32 tiled output shares one factory; the redundant tiled container is gone. Production <code>training/linear.py</code> is 37 lines smaller. Same-session A/B retained performance (Qwen old 230.94 ms vs consolidated 229.87–231.42 ms before clock drift; Muse 150.44 vs 149.08 ms), so no boost-state speedup is claimed.</li>
+<li>Latest training checkpoints: <code>dc1fb8b</code> · graph-safe cosine warmup; <code>e46c0e5</code> · packed Qwen recurrence loop bounds and quality-safe LoRA default; <code>32f7eb1</code> · exact packed SFT with segmented tensor-core attention and recurrence; <code>e99ae34</code> · graph-captured valid-token accumulation and wider-row K64 MMA; <code>8c39442</code> · deeper K64 split-K MMA pipeline; <code>b81c3f8</code> · coalesced FP32 split-K fragment stores; <code>5dcda03</code> / <code>cdfa151</code> · consolidated GEMM factories; <code>d448626</code> · deterministic shared-scratch split-K base Linear; <code>de61465</code> · narrow 64×16 training MMA; <code>8621d49</code> · no-copy regular-right MMA Linear backward; <code>33005a0</code> · shared pipelined MMA Linear forward; <code>1690693</code> · deterministic Gated Delta backward; <code>d14a292</code> · low-rank split-K tensor cores; <code>9544d00</code> · direct GGUF loaders and stable production-scale gradients; <code>07b0603</code> · captured trainer and adapter restore</li>
+</ul>
+</article>
+<article class="card span2">
+<h2>Next bounded work</h2>
+<ul>
+<li>Profile the shared split-K MMA pipeline against cuBLAS and improve the kernel body rather than adding geometry variants; then tune the Gated Delta reverse/materialization pair</li>
+<li>Implement opt-in global gradient-norm clipping only with a deterministic <code>tile_sum</code> reduction tree and measured overhead</li>
+<li>Reduce cold training kernel compilation while preserving the fast 2.61 s warm test loop and simple cache behavior</li>
+<li>Measure realistic variable-length packed corpora and tune only where utilization or Qwen throughput shows a material gap</li>
+<li>Extend the 64-step real-data quality gate with a larger held-out/control set and early-stopping policy</li>
+<li>Run multi-needle 130k/249k YaRN quality checks when justified</li>
+<li class="warn">Exact full-attention prefill remains O(N²); temporary memory stays bounded</li>
+</ul>
+</article>
+</section>
+<p class="foot">Latest: <code>09e3d08</code> native NVFP4 throughput · <code>519aea2</code> native NVFP4 inference · <code>dc1fb8b</code> graph-safe cosine warmup · <code>e46c0e5</code> packed Qwen recurrence tuning + quality-safe LoRA default · <code>32f7eb1</code> exact packed SFT · <code>e99ae34</code> graph-captured training accumulation · <code>8c39442</code> deeper split-K pipeline · <code>b81c3f8</code> coalesced split-K fragment stores · <code>5dcda03</code> / <code>cdfa151</code> consolidated training GEMM factories · <code>d448626</code> shared-scratch split-K training MMA · <code>de61465</code> narrow 64×16 training MMA · <code>8621d49</code> no-copy regular-right training MMA · <code>33005a0</code> shared pipelined training MMA · <code>1690693</code> deterministic Gated Delta backward · <code>d14a292</code> low-rank split-K LoRA · <code>9544d00</code> stable GGUF LoRA training · <code>07b0603</code> captured trainer and restore · <code>7f1a815</code> causal SFT batching · <code>7433867</code> exact Qwen/Muse training builders · <code>613276d</code> causal LM training head · <code>40c2fa1</code> graph-safe training stacks · <code>8bf0ebf</code> Muse batching · <code>f3ea721</code> adaptive B8 · <code>4ec4b4b</code> shared Q8 activation · <code>2b463ec</code> bounded Q8 loading · <code>4160ae2</code> narrow Q8 decode · <code>ba4acb8</code> Q8 decode · <code>0001db9</code> Q8 pipeline · <code>3f3c52a</code> Q8 tensor cores · <code>3555f75</code> GQA reuse · <code>60d9ed2</code> YaRN</p>
+</main>
+</body>
+</html>
