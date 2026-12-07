@@ -444,7 +444,10 @@ class TokenGeneration:
                 if self.options["temperature"] > 0 or self.options["presence_penalty"]
                 else None
             )
-            if self.use_dflash and remaining >= self.runner.dflash.block_size:
+            draft = self.runner.dflash if self.use_dflash else None
+            if draft is not None and remaining >= getattr(
+                draft, "verification_rows", draft.block_size
+            ):
                 self.pending.extend(self.runner.decode_dflash(token, sample=sample)[0])
             elif self.use_mtp and remaining > getattr(
                 self.runner, "mtp_draft_tokens", 2

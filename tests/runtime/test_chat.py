@@ -1,10 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
-from warp_nn.runtime.chat import generate_tokens, split_reasoning, split_tool_prefix
+from warp_nn.runtime.chat import (
+    TokenGeneration,
+    generate_tokens,
+    split_reasoning,
+    split_tool_prefix,
+)
 
 
 class _Runner:
@@ -166,8 +173,6 @@ def test_reasoning_stream_handles_split_terminators(split):
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_speculative_generation_uses_identical_penalty_history(temperature):
-    from warp_nn.runtime.chat import TokenGeneration
-
     class Runner:
         class dflash:
             block_size = 3
@@ -210,3 +215,31 @@ def test_speculative_generation_uses_identical_penalty_history(temperature):
         results.append(list(generation))
         assert runner.position == 2  # EOS was sampled but not committed.
     assert results == [[1, 2, 3], [1, 2, 3]]
+
+
+@pytest.mark.parametrize(("limit", "speculative_calls"), [(4, 0), (5, 1)])
+def test_dflash_uses_verification_width_at_output_limit(limit, speculative_calls):
+    class Runner:
+        dflash = SimpleNamespace(block_size=8, verification_rows=4)
+        proposals = 0
+        position = 0
+
+        def sample_greedy(self, logits):
+            return logits
+
+        def decode(self, token_id):
+            self.position += 1
+            return token_id + 1
+
+        def decode_dflash(self, token_id, *, sample=None):
+            self.proposals += 1
+            self.position += 4
+            return list(range(token_id + 1, token_id + 5)), 3
+
+    runner = Runner()
+    tokenizer = SimpleNamespace(eos_token_id=0)
+    generation = TokenGeneration(runner, tokenizer, 1, limit, use_dflash=True)
+    assert list(generation) == list(range(1, limit + 1))
+    assert runner.proposals == speculative_calls
+    assert runner.position == limit
+    assert not generation.pending
