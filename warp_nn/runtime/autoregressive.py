@@ -15,8 +15,8 @@ from warp_nn.runtime.formats.gguf import (
     BlockQuantizedTensor,
 )
 from warp_nn.runtime.kernels import (
+    _VocabularyTopK,
     _get_greedy_argmax_kernels,
-    _get_top_k_kernels,
     _set_sequence_end,
     _stage_mrope_token_position,
     _stage_token_position,
@@ -584,81 +584,29 @@ class AutoregressiveRunner:
             tokens = np.lexsort((np.arange(vocabulary), -values))[:top_k]
             return values[tokens], tokens.astype(np.int32) + token_start
 
-        tile_width = 512
-        partial_count = (vocabulary + tile_width - 1) // tile_width
         maximum_k = min(32 if top_k <= 32 else 64, vocabulary)
-        merge_groups = min(16, tile_width // maximum_k)
         states = getattr(self, "_top_k_states", None)
         if states is None:
             states = self._top_k_states = {}
         state_key = (vocabulary, maximum_k)
         state = states.get(state_key)
         if state is None:
-            candidate_count = partial_count * maximum_k
-            merge_count = (partial_count + merge_groups - 1) // merge_groups
-            values = wp.empty(candidate_count, dtype=wp.float32, device=self.device)
-            tokens = wp.empty(candidate_count, dtype=wp.int32, device=self.device)
-            merge_values = wp.empty(
-                merge_count * maximum_k, dtype=wp.float32, device=self.device
-            )
-            merge_tokens = wp.empty(
-                merge_count * maximum_k, dtype=wp.int32, device=self.device
-            )
             host_values = wp.empty(
                 maximum_k, dtype=wp.float32, device="cpu", pinned=True
             )
             host_tokens = wp.empty(maximum_k, dtype=wp.int32, device="cpu", pinned=True)
             state = states[state_key] = (
-                _get_top_k_kernels(tile_width, maximum_k, self.dtype),
-                values,
-                tokens,
-                merge_values,
-                merge_tokens,
+                _VocabularyTopK.allocate(logits, maximum_k),
                 host_values,
                 host_tokens,
             )
         # Preserve the established inspection/debug handle while range-specific
         # buffers live in the keyed cache above.
         self._top_k_state = state
-        (
-            kernels,
-            values,
-            tokens,
-            merge_values,
-            merge_tokens,
-            host_values,
-            host_tokens,
-        ) = state
-        wp.launch_tiled(
-            kernels[0],
-            dim=partial_count,
-            inputs=[logits, values, tokens],
-            block_dim=256,
-            device=self.device,
-        )
-        source_values, source_tokens = values, tokens
-        target_values, target_tokens = merge_values, merge_tokens
-        input_groups = partial_count
-        while input_groups > 1:
-            output_groups = (input_groups + merge_groups - 1) // merge_groups
-            wp.launch_tiled(
-                kernels[1],
-                dim=output_groups,
-                inputs=[
-                    source_values,
-                    source_tokens,
-                    target_values,
-                    target_tokens,
-                    input_groups,
-                ],
-                block_dim=256,
-                device=self.device,
-            )
-            source_values, target_values = target_values, source_values
-            source_tokens, target_tokens = target_tokens, source_tokens
-            input_groups = output_groups
-        wp.copy(host_values, source_values, count=top_k)
-        wp.copy(host_tokens, source_tokens, count=top_k)
+        plan, host_values, host_tokens = state
+        values, tokens = plan.execute(logits)
+        wp.copy(host_values, values.flatten(), count=top_k)
+        wp.copy(host_tokens, tokens.flatten(), count=top_k)
         wp.synchronize_stream(self.device)
         return (
             host_values.numpy()[:top_k].copy(),

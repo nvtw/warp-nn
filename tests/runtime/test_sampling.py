@@ -6,6 +6,7 @@ import pytest
 import warp as wp
 
 from warp_nn.runtime.autoregressive import AutoregressiveRunner
+from warp_nn.runtime.kernels import _VocabularyTopK
 from warp_nn.runtime.sampling import sample_runner_token, sample_token
 
 
@@ -77,3 +78,18 @@ def test_top_k_uses_last_row_and_vocabulary_range(device):
     actual, tokens = runner.read_top_k(logits, 20, token_start=10, token_stop=100)
     np.testing.assert_array_equal(tokens, np.arange(99, 79, -1))
     np.testing.assert_array_equal(actual, tokens)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("top_k", [16, 64])
+def test_vocabulary_top_k_keeps_rows_and_ties_separate(top_k):
+    vocab = 8325
+    source = np.random.default_rng(42).integers(-8, 9, (3, 2, vocab)).astype(np.float32)
+    source[:, 0] = 100
+    logits = wp.array(source, dtype=wp.bfloat16, device="cuda")
+    values, tokens = _VocabularyTopK.allocate(logits, top_k).execute(logits)
+    expected = np.argsort(-source[:, -1], axis=1, kind="stable")[:, :top_k]
+    np.testing.assert_array_equal(tokens.numpy(), expected)
+    np.testing.assert_array_equal(
+        values.numpy(), np.take_along_axis(source[:, -1], expected, axis=1)
+    )

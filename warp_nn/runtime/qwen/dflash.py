@@ -14,13 +14,13 @@ import warp as wp
 from warp_nn.runtime.formats.gguf import BlockQuantizedTensor, PackedQuantizedTensor
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import (
+    _VocabularyTopK,
     _add_arrays_kernel,
     _concatenate_attention_streams_kernel,
     _gather_rows_kernel,
     _get_gather_q2_k_rows_kernel,
     _get_gather_q8_0_rows_kernel,
     _get_mrope_embedding_kernel,
-    _get_top_k_kernels,
     _shift_append_heads_kernel,
     _shift_valid_kernel,
 )
@@ -100,7 +100,7 @@ def _select_candidate_kernel(
 ):
     best = wp.int32(0)
     score = scores[0]
-    for candidate in range(1, 16):
+    for candidate in range(1, scores.shape[0]):
         if scores[candidate] > score:
             best = candidate
             score = scores[candidate]
@@ -295,27 +295,9 @@ class _ProposalPlan(_Plan):
         self.logits = self.tensors["candidate.logits"].reshape(
             (proposals, 1, draft.vocabulary)
         )
-        self.top_k = 16
-        self.top_k_kernels = _get_top_k_kernels(512, self.top_k, self.dtype)
-        partials = (draft.vocabulary + 511) // 512
-        merges = (partials + 15) // 16
-        self.top_k_states = [
-            (
-                wp.empty(partials * self.top_k, dtype=wp.float32, device=self.device),
-                wp.empty(partials * self.top_k, dtype=wp.int32, device=self.device),
-                wp.empty(merges * self.top_k, dtype=wp.float32, device=self.device),
-                wp.empty(merges * self.top_k, dtype=wp.int32, device=self.device),
-            )
-            for _ in range(proposals)
-        ]
-        self.candidate_values = wp.empty(
-            (proposals, self.top_k), dtype=wp.float32, device=self.device
-        )
-        self.candidate_tokens = wp.empty(
-            (proposals, self.top_k), dtype=wp.int32, device=self.device
-        )
+        self.candidate_top_k = _VocabularyTopK.allocate(self.logits, 16)
         self.candidate_scores = wp.empty(
-            self.top_k, dtype=wp.float32, device=self.device
+            self.candidate_top_k.top_k, dtype=wp.float32, device=self.device
         )
         self.path = wp.empty(proposals, dtype=wp.int32, device=self.device)
 
@@ -589,58 +571,16 @@ class _ProposalPlan(_Plan):
         self.execute_op("candidate.hidden")
         self.execute_op("candidate.logits")
         self.execute_op("candidate.projected")
-        for row, state in enumerate(self.top_k_states):
-            values, tokens, merge_values, merge_tokens = state
-            partials = values.shape[0] // self.top_k
-            wp.launch_tiled(
-                self.top_k_kernels[0],
-                dim=partials,
-                inputs=[self.logits[row : row + 1], values, tokens],
-                block_dim=256,
-                device=self.device,
-            )
-            source_values, target_values = values, merge_values
-            source_tokens, target_tokens = tokens, merge_tokens
-            input_groups = partials
-            while input_groups > 1:
-                output_groups = (input_groups + 15) // 16
-                wp.launch_tiled(
-                    self.top_k_kernels[1],
-                    dim=output_groups,
-                    inputs=[
-                        source_values,
-                        source_tokens,
-                        target_values,
-                        target_tokens,
-                        input_groups,
-                    ],
-                    block_dim=256,
-                    device=self.device,
-                )
-                source_values, target_values = target_values, source_values
-                source_tokens, target_tokens = target_tokens, source_tokens
-                input_groups = output_groups
-            wp.copy(
-                self.candidate_values.flatten(),
-                source_values,
-                dest_offset=row * self.top_k,
-                count=self.top_k,
-            )
-            wp.copy(
-                self.candidate_tokens.flatten(),
-                source_tokens,
-                dest_offset=row * self.top_k,
-                count=self.top_k,
-            )
+        candidate_values, candidate_tokens = self.candidate_top_k.execute(self.logits)
         projected = self.tensors["candidate.projected"]
         for position in range(self.path.size):
             wp.launch(
                 _candidate_scores_kernel,
-                dim=self.top_k,
+                dim=self.candidate_scores.size,
                 inputs=[
                     projected,
-                    self.candidate_tokens,
-                    self.candidate_values,
+                    candidate_tokens,
+                    candidate_values,
                     self.input_ids,
                     self.path,
                     self.draft.weights["candidate_selector.predecessor_codebook"],
@@ -655,7 +595,7 @@ class _ProposalPlan(_Plan):
                 dim=1,
                 inputs=[
                     self.candidate_scores,
-                    self.candidate_tokens,
+                    candidate_tokens,
                     self.path,
                     position,
                 ],

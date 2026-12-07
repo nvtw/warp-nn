@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any
+from typing import Any, NamedTuple
 
 import warp as wp
 
@@ -4660,7 +4660,7 @@ def _get_greedy_argmax_kernels(
 
 @lru_cache(maxsize=None)
 def _get_top_k_kernels(tile_width: int, top_k: int, dtype: type):
-    """Build an exact hierarchical top-k over the final vocabulary row."""
+    """Build an exact hierarchical top-k over each final vocabulary row."""
     TILE_WIDTH = tile_width
     TOP_K = top_k
     MERGE_GROUPS = min(16, tile_width // top_k)
@@ -4702,12 +4702,12 @@ def _get_top_k_kernels(tile_width: int, top_k: int, dtype: type):
     @wp.kernel(enable_backward=False, module="unique")
     def partial_top_k(
         logits: wp.array3d(dtype=DTYPE),
-        values: wp.array1d[wp.float32],
-        tokens: wp.array1d[wp.int32],
+        values: wp.array2d[wp.float32],
+        tokens: wp.array2d[wp.int32],
     ):
         """Extract top-k candidates from one contiguous vocabulary tile."""
         typed_zero = DTYPE(0.0)  # noqa: F841 - retain dtype in the Warp closure
-        partial = wp.tid()
+        row, partial = wp.tid()
         offset = partial * TILE_WIDTH
         vocabulary = logits.shape[2]
         local_indices = wp.tile_arange(0, TILE_WIDTH, dtype=wp.int32)
@@ -4716,35 +4716,22 @@ def _get_top_k_kernels(tile_width: int, top_k: int, dtype: type):
         candidates = wp.tile_map(
             mask_logit,
             wp.tile_load(
-                logits[0, logits.shape[1] - 1], shape=TILE_WIDTH, offset=offset
+                logits[row, logits.shape[1] - 1], shape=TILE_WIDTH, offset=offset
             ),
             indices,
             vocabulary,
         )
         for rank in range(TOP_K):
-            maximum_index = wp.tile_extract(wp.tile_argmax(candidates), 0)
-            maximum = wp.tile_extract(candidates, maximum_index)
+            maximum = wp.tile_extract(wp.tile_max(candidates), 0)
             tied_tokens = wp.tile_map(
                 matching_token, candidates, active_tokens, maximum
             )
             local_token = wp.tile_extract(wp.tile_argmin(tied_tokens), 0)
-            wp.tile_store(
-                values,
-                wp.tile_full(
-                    shape=1,
-                    value=wp.tile_extract(candidates, local_token),
-                    dtype=wp.float32,
-                ),
-                offset=partial * TOP_K + rank,
+            values[row, partial * TOP_K + rank] = wp.tile_extract(
+                candidates, local_token
             )
-            wp.tile_store(
-                tokens,
-                wp.tile_full(
-                    shape=1,
-                    value=wp.tile_extract(active_tokens, local_token),
-                    dtype=wp.int32,
-                ),
-                offset=partial * TOP_K + rank,
+            tokens[row, partial * TOP_K + rank] = wp.tile_extract(
+                active_tokens, local_token
             )
             candidates = wp.tile_map(
                 remove_selected, candidates, local_indices, local_token
@@ -4755,39 +4742,40 @@ def _get_top_k_kernels(tile_width: int, top_k: int, dtype: type):
 
     @wp.kernel(enable_backward=False, module="unique")
     def merge_top_k(
-        values: wp.array1d[wp.float32],
-        tokens: wp.array1d[wp.int32],
-        output_values: wp.array1d[wp.float32],
-        output_tokens: wp.array1d[wp.int32],
+        values: wp.array2d[wp.float32],
+        tokens: wp.array2d[wp.int32],
+        output_values: wp.array2d[wp.float32],
+        output_tokens: wp.array2d[wp.int32],
         input_groups: int,
     ):
         """Merge up to 16 adjacent top-k groups into one sorted group."""
-        group = wp.tid()
+        row, group = wp.tid()
         offset = group * MERGE_CANDIDATES
         local_indices = wp.tile_arange(0, MERGE_CANDIDATES, dtype=wp.int32)
         indices = wp.tile_map(add_offset, local_indices, offset)
         count = input_groups * TOP_K
         candidates = wp.tile_map(
             mask_merge_value,
-            wp.tile_load(values, shape=MERGE_CANDIDATES, offset=offset),
+            wp.tile_load(values[row], shape=MERGE_CANDIDATES, offset=offset),
             indices,
             count,
         )
         active_tokens = wp.tile_map(
             mask_merge_token,
-            wp.tile_load(tokens, shape=MERGE_CANDIDATES, offset=offset),
+            wp.tile_load(tokens[row], shape=MERGE_CANDIDATES, offset=offset),
             indices,
             count,
         )
         for rank in range(TOP_K):
-            maximum_index = wp.tile_extract(wp.tile_argmax(candidates), 0)
-            maximum = wp.tile_extract(candidates, maximum_index)
+            maximum = wp.tile_extract(wp.tile_max(candidates), 0)
             tied_tokens = wp.tile_map(
                 matching_token, candidates, active_tokens, maximum
             )
             selected = wp.tile_extract(wp.tile_argmin(tied_tokens), 0)
-            output_values[group * TOP_K + rank] = wp.tile_extract(candidates, selected)
-            output_tokens[group * TOP_K + rank] = wp.tile_extract(
+            output_values[row, group * TOP_K + rank] = wp.tile_extract(
+                candidates, selected
+            )
+            output_tokens[row, group * TOP_K + rank] = wp.tile_extract(
                 active_tokens, selected
             )
             candidates = wp.tile_map(
@@ -4798,6 +4786,56 @@ def _get_top_k_kernels(tile_width: int, top_k: int, dtype: type):
             )
 
     return partial_top_k, merge_top_k
+
+
+class _VocabularyTopK(NamedTuple):
+    """Fixed device buffers and merge stages for one or more logit rows."""
+
+    top_k: int
+    kernels: tuple
+    buffers: tuple
+
+    @classmethod
+    def allocate(cls, logits, top_k):
+        tile = 512
+        merge_groups = min(16, tile // top_k)
+        rows = logits.shape[0]
+        groups = (logits.shape[2] + tile - 1) // tile
+        buffers = []
+        while True:
+            shape = (rows, groups * top_k)
+            buffers.append(
+                (
+                    wp.empty(shape, dtype=wp.float32, device=logits.device),
+                    wp.empty(shape, dtype=wp.int32, device=logits.device),
+                )
+            )
+            if groups == 1:
+                break
+            groups = (groups + merge_groups - 1) // merge_groups
+        return cls(top_k, _get_top_k_kernels(tile, top_k, logits.dtype), tuple(buffers))
+
+    def execute(self, logits):
+        values, tokens = self.buffers[0]
+        groups = values.shape[1] // self.top_k
+        wp.launch_tiled(
+            self.kernels[0],
+            dim=(logits.shape[0], groups),
+            inputs=[logits, values, tokens],
+            block_dim=256,
+            device=logits.device,
+        )
+        for output_values, output_tokens in self.buffers[1:]:
+            output_groups = output_values.shape[1] // self.top_k
+            wp.launch_tiled(
+                self.kernels[1],
+                dim=(logits.shape[0], output_groups),
+                inputs=[values, tokens, output_values, output_tokens, groups],
+                block_dim=256,
+                device=logits.device,
+            )
+            values, tokens, groups = output_values, output_tokens, output_groups
+        return values, tokens
 
 
 def _array_type(dtype: type, ndim: int):

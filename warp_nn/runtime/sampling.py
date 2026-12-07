@@ -53,9 +53,7 @@ def sample_token(
 ) -> int:
     """Sample one token from the last logits row on the host."""
     values = logits.numpy() if hasattr(logits, "numpy") else np.asarray(logits)
-    values = (
-        np.asarray(values, dtype=np.float64).reshape(-1, values.shape[-1])[-1].copy()
-    )
+    values = np.array(values.reshape(-1, values.shape[-1])[-1], dtype=np.float64)
     validate_sampling(temperature, top_k, top_p, presence_penalty)
     if presence_penalty and len(previous_tokens):
         seen = np.asarray(tuple(previous_tokens), dtype=np.int64)
@@ -63,10 +61,11 @@ def sample_token(
         values[np.unique(seen)] -= presence_penalty
     if temperature == 0.0:
         return int(np.argmax(values))
-    candidates = np.arange(values.size)
     if 0 < top_k < values.size:
         candidates = np.argpartition(values, -top_k)[-top_k:]
         values = values[candidates]
+    else:
+        candidates = np.arange(values.size)
     return sample_candidates(
         values, candidates, temperature, top_p, rng or np.random.default_rng()
     )
