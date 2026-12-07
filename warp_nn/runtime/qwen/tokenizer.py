@@ -232,8 +232,8 @@ class Qwen4Tokenizer(ByteLevelTokenizer):
                 raise ValueError(f"Unsupported Qwen4 chat role {role!r}")
             content = message.get("content")
             vision_content = isinstance(content, QwenVisionContent)
-            if vision_content and role != "user":
-                raise ValueError("Qwen4 vision input requires a user message")
+            if vision_content and role not in ("user", "tool"):
+                raise ValueError("Qwen4 vision input requires a user or tool message")
             if not vision_content:
                 content = _text(content)
             ids.extend(self.encode(f"<|im_start|>{role}\n"))

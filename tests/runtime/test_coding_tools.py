@@ -3,7 +3,10 @@
 
 import subprocess
 
-from warp_nn.runtime.services.coding_tools import CodingTools
+import numpy as np
+
+from warp_nn.runtime.formats.image import write_png_rgb8
+from warp_nn.runtime.services.coding_tools import CodingTools, OpenedImage
 
 
 def test_coding_tools_read_search_write_and_edit(tmp_path):
@@ -87,6 +90,28 @@ def test_coding_tools_fallback_search_does_not_follow_external_symlinks(tmp_path
     ).startswith("Wrote")
     assert not (root / "escape.txt").is_symlink()
     assert outside.read_text() == "private-needle"
+
+
+def test_open_image_attaches_an_immutable_workspace_png(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    tools = CodingTools(
+        root, shell="none", state_dir=tmp_path / "state", open_images=True
+    )
+    image = root / "test.png"
+    write_png_rgb8(image, np.zeros((2, 2, 3), dtype=np.uint8))
+    pixels = image.read_bytes()
+    opened = tools.execute("open_image", {"path": "test.png"})
+    assert isinstance(opened, OpenedImage)
+    image.write_bytes(b"changed")
+    assert opened.snapshot.read_bytes() == pixels
+    assert tools.execute("open_image", {"path": "test.png"}).startswith("Error:")
+    (root / "outside.png").symlink_to(opened.snapshot)
+    assert tools.execute("open_image", {"path": "outside.png"}).startswith("Error:")
+    assert tools.execute("open_image", {"path": str(opened.snapshot)}).startswith(
+        "Error:"
+    )
+    tools.close()
 
 
 def test_coding_example_requires_explicit_root_and_sandbox(tmp_path, monkeypatch):

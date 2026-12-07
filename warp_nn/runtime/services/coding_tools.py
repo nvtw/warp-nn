@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import atexit
+from dataclasses import dataclass
+import hashlib
 import json
 import math
 import shutil
@@ -16,6 +18,7 @@ import threading
 import time
 import uuid
 
+from warp_nn.runtime.formats.image import decode_png_rgb8
 from warp_nn.runtime.services import workspace_files
 from warp_nn.runtime.services.sandbox import (
     SandboxLimits,
@@ -123,6 +126,20 @@ FILE_TOOL_SCHEMAS = (
     ),
 )
 
+OPEN_IMAGE_SCHEMA = _schema(
+    "open_image",
+    "Open a PNG in the trusted workspace and see its visual contents. Pass a workspace-relative path.",
+    {"path": {"type": "string"}},
+    ("path",),
+)
+
+
+@dataclass(frozen=True)
+class OpenedImage:
+    name: str
+    snapshot: Path
+
+
 COMMAND_TOOL_SCHEMA = _schema(
     "run_command",
     "Run a sandboxed shell command in the trusted folder, without network or host display access.",
@@ -181,12 +198,20 @@ class CodingTools:
     """
 
     def __init__(
-        self, root, shell="sandbox", *, limits=None, state_dir=None, read_only=()
+        self,
+        root,
+        shell="sandbox",
+        *,
+        limits=None,
+        state_dir=None,
+        read_only=(),
+        open_images=False,
     ):
         if shell not in ("sandbox", "unsafe", "none"):
             raise ValueError("shell must be 'sandbox', 'unsafe', or 'none'")
         self.root = Path(root).resolve()
         self.shell = shell
+        self.open_images = open_images
         self.limits = limits or SandboxLimits()
         self.read_only = tuple(
             str(Path(path).resolve(strict=True)) for path in read_only
@@ -196,6 +221,7 @@ class CodingTools:
         )
         self.schemas = (
             FILE_TOOL_SCHEMAS
+            + ((OPEN_IMAGE_SCHEMA,) if open_images else ())
             + (PROGRESS_TOOL_SCHEMA,)
             + (
                 (COMMAND_TOOL_SCHEMA,) + JOB_TOOL_SCHEMAS
@@ -249,6 +275,8 @@ class CodingTools:
                     )
                 (self.state_dir / "progress.txt").write_text(summary)
                 return "Progress checkpoint saved."
+            if name == "open_image" and self.open_images:
+                return self._open_image(**arguments)
             if name in ("write_file", "edit_file", "set_executable") and any(
                 job["thread"].is_alive() for job in self.jobs.values()
             ):
@@ -294,6 +322,20 @@ class CodingTools:
             return methods[name](**arguments, _cancelled=cancelled)
         except Exception as error:
             return f"Error: {error}"
+
+    def _open_image(self, path):
+        files = workspace_files.WorkspaceFiles(self.root)
+        files.parts(path)
+        if Path(path).suffix.lower() != ".png":
+            raise ValueError("open_image requires a PNG file")
+        data = files.read_bytes(path)
+        decode_png_rgb8(data, path, maximum_pixels=16_777_216)
+        directory = self.state_dir / "images"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        snapshot = directory / (hashlib.sha256(data).hexdigest() + ".png")
+        if not snapshot.is_file():
+            snapshot.write_bytes(data)
+        return OpenedImage(path, snapshot)
 
     @staticmethod
     def _duration(value, maximum):

@@ -60,7 +60,7 @@ from warp_nn.runtime.chat import (
     ReasoningStream,
     split_tool_prefix,
 )
-from warp_nn.runtime.services.coding_tools import CodingTools
+from warp_nn.runtime.services.coding_tools import CodingTools, OpenedImage
 from warp_nn.runtime.sampling import validate_sampling
 
 
@@ -531,6 +531,9 @@ def main(argv=None, *, coding_agent=False):
     multimodal = args.multimodal or args.vision_path is not None
     processor = create_multimodal_processor(args.model_dir) if multimodal else None
     tokenizer = processor.tokenizer if processor else create_tokenizer(args.model_dir)
+    open_images = processor is not None and getattr(
+        tokenizer, "separate_vision_controls", False
+    )
     thinking = (
         tokenizer.default_enable_thinking if args.thinking is None else args.thinking
     )
@@ -598,6 +601,10 @@ def main(argv=None, *, coding_agent=False):
             (system or "")
             + " Work is in a disposable copy; Git metadata, common credential files and dependency directories are excluded."
         )
+    if args.coding_agent and open_images:
+        system = (
+            system or ""
+        ) + " Use open_image to inspect the visual contents of workspace PNG files."
     if args.coding_agent and args.sandbox_read_only:
         system = (
             (system or "")
@@ -641,6 +648,7 @@ def main(argv=None, *, coding_agent=False):
                 workspace_bytes=args.sandbox_workspace_gib * 1024**3,
             ),
             read_only=args.sandbox_read_only,
+            open_images=open_images,
             state_dir=workspace_session.directory / "logs"
             if workspace_session
             else None,
@@ -965,7 +973,12 @@ def main(argv=None, *, coding_agent=False):
                         save_session()
                         print("[Cancelled.]")
                         break
-                    _show_tool_result(result)
+                    if isinstance(result, OpenedImage):
+                        text = f"Opened workspace image {result.name!r}."
+                        _show_tool_result(text)
+                        result = _media_message(text, [("image", result.snapshot)])
+                    else:
+                        _show_tool_result(result)
                     messages.append(
                         {
                             "role": "tool",

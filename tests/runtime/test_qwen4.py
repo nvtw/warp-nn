@@ -99,6 +99,21 @@ def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
         == vision.media[0].feature_count
     )
     assert vision.token_ids[vision.feature_starts[0]] == controls["<|image_pad|>"]
+    tool_vision = create_multimodal_processor(tmp_path).encode_chat(
+        [
+            {
+                "role": "tool",
+                "content": [
+                    {"type": "image", "image": np.zeros((256, 256, 3), dtype=np.uint8)},
+                    {"type": "text", "text": "Opened image."},
+                ],
+            }
+        ],
+    )
+    assert (
+        tool_vision.token_ids[tool_vision.feature_starts[0]]
+        == controls["<|image_pad|>"]
+    )
 
     tools = [
         {"name": "write", "parameters": {"properties": {"body": {"type": "string"}}}}
