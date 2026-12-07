@@ -43,6 +43,21 @@ def test_safetensor_archive_loads_shards_and_bfloat16_bits(tmp_path):
     np.testing.assert_array_equal(loaded.numpy().view(np.uint16), bits)
 
 
+def test_safetensor_archive_loads_into_a_packed_view(tmp_path):
+    values = np.arange(6, dtype=np.float32).reshape(2, 3)
+    write_safetensors(
+        tmp_path / "model.safetensors",
+        {"weight": ("F32", values.shape, values.tobytes())},
+    )
+    archive = SafeTensorArchive(tmp_path)
+    storage = wp.zeros((3, 3), dtype=wp.float32, device="cpu")
+    with pytest.raises(ValueError, match="matching shape"):
+        archive.load_into({"weight": storage})
+    archive.load_into({"weight": storage[1:]})
+    np.testing.assert_array_equal(storage.numpy()[0], np.zeros(3))
+    np.testing.assert_array_equal(storage.numpy()[1:], values)
+
+
 def test_safetensor_archive_rejects_invalid_range(tmp_path):
     write_safetensors(tmp_path / "model.safetensors", {"bad": ("F32", (2,), b"\0" * 4)})
 

@@ -67,30 +67,19 @@ def load_qwen_expert_weights(archive, prefix, expert_count, device, *, block_sha
         projections.extend(
             (
                 (gate_suffix, gate_up, 0, gate_info),
-                (up_suffix, gate_up, gate_rows * gate_inner, up_info),
+                (up_suffix, gate_up, gate_rows, up_info),
                 (down_suffix, down, 0, down_info),
             )
         )
 
-    for start in range(0, expert_count, 16):
-        copies = []
-        for expert in range(start, min(start + 16, expert_count)):
-            for suffix, target, offset, reference in projections:
-                name = f"{routed}{expert}.{suffix}"
-                info = archive.metadata(name)
-                if info.shape != reference.shape or info.dtype != reference.dtype:
-                    raise ValueError(f"Incompatible Qwen expert tensor {name}")
-                stride = target.shape[1] * target.shape[2]
-                copies.append((name, target, expert * stride + offset))
-        batch = archive.load(device, (name for name, _, _ in copies))
-        for name, target, offset in copies:
-            source = batch[name]
-            wp.copy(
-                target.flatten(),
-                source.flatten(),
-                dest_offset=offset,
-                count=source.size,
-            )
+    destinations = {
+        f"{routed}{expert}.{suffix}": target[expert][
+            offset : offset + reference.shape[0]
+        ]
+        for expert in range(expert_count)
+        for suffix, target, offset, reference in projections
+    }
+    archive.load_into(destinations)
     return shared_weights
 
 

@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import Iterable
+from collections.abc import Iterable, Mapping
 
 import json
 import mmap
@@ -233,58 +233,88 @@ class SafeTensorArchive:
         permits format-neutral conversion of checkpoints containing tensors above
         Warp's rank-four array limit without a CPU copy.
         """
+        return self._load(
+            device, self.names if names is None else tuple(names), flatten, {}
+        )
+
+    def load_into(self, destinations: Mapping[str, wp.array]) -> None:
+        """Upload named tensors directly into contiguous preallocated views."""
+        if destinations:
+            device = next(iter(destinations.values())).device
+            self._load(device, tuple(destinations), False, destinations)
+
+    def _load(self, device, selected, flatten, destinations):
         device = wp.get_device(device)
-        selected = self.names if names is None else tuple(names)
         unknown = set(selected) - self._metadata.keys()
         if unknown:
             raise KeyError(f"Unknown safetensors: {sorted(unknown)}")
 
         by_shard: dict[Path, list[str]] = defaultdict(list)
+        shapes = {}
         for name in selected:
-            by_shard[self._metadata[name].shard].append(name)
+            info = self._metadata[name]
+            shape = (
+                (int(np.prod(info.shape, dtype=np.int64)),) if flatten else info.shape
+            )
+            if len(shape) > 4:
+                raise ValueError(
+                    f"Safetensor '{name}' has rank {len(shape)}; load it with flatten=True"
+                )
+            if name in destinations:
+                target = destinations[name]
+                if (target.shape, target.dtype, target.device) != (
+                    shape,
+                    info.dtype,
+                    device,
+                ) or not target.is_contiguous:
+                    raise ValueError(
+                        f"Destination for safetensor '{name}' must be contiguous with matching shape, dtype, and device"
+                    )
+            shapes[name] = shape
+            by_shard[info.shard].append(name)
 
         output = {}
         streams = []
         mappings = []
         byte_views = []
         host_views = []
-        for shard, shard_names in by_shard.items():
-            stream = shard.open("rb")
-            mapping = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
-            streams.append(stream)
-            mappings.append(mapping)
-            for name in shard_names:
-                info = self._metadata[name]
-                raw = np.ndarray(
-                    (info.nbytes,), dtype=np.uint8, buffer=mapping, offset=info.offset
-                )
-                shape = (
-                    (int(np.prod(info.shape, dtype=np.int64)),)
-                    if flatten
-                    else info.shape
-                )
-                if len(shape) > 4:
-                    raise ValueError(
-                        f"Safetensor '{name}' has rank {len(shape)}; load it with flatten=True"
+        try:
+            for shard, shard_names in by_shard.items():
+                stream = shard.open("rb")
+                streams.append(stream)
+                mapping = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+                mappings.append(mapping)
+                if destinations:
+                    shard_names.sort(key=lambda name: self._metadata[name].offset)
+                for name in shard_names:
+                    info = self._metadata[name]
+                    raw = np.ndarray(
+                        (info.nbytes,),
+                        dtype=np.uint8,
+                        buffer=mapping,
+                        offset=info.offset,
                     )
-                host = wp.array(
-                    ptr=raw.ctypes.data,
-                    dtype=info.dtype,
-                    shape=shape,
-                    capacity=info.nbytes,
-                    device="cpu",
-                )
-                byte_views.append(raw)
-                host_views.append(host)
-                output[name] = wp.clone(host, device=device)
-
-        event = (
-            wp.get_stream(device).record_event() if device.is_cuda and output else None
-        )
-        resources = (host_views, byte_views, mappings, streams)
-        # Finish uploads before returning so mmap cleanup can never race a
-        # caller that immediately begins CUDA graph capture.
-        _release_mappings(resources, event)
+                    host = wp.array(
+                        ptr=raw.ctypes.data,
+                        dtype=info.dtype,
+                        shape=shapes[name],
+                        capacity=info.nbytes,
+                        device="cpu",
+                    )
+                    byte_views.append(raw)
+                    host_views.append(host)
+                    if name in destinations:
+                        wp.copy(destinations[name], host)
+                    else:
+                        output[name] = wp.clone(host, device=device)
+        finally:
+            # Keep every mapping alive until any enqueued uploads finish, including after an error.
+            event = (
+                wp.get_stream(device).record_event()
+                if device.is_cuda and host_views
+                else None
+            )
+            _release_mappings((host_views, byte_views, mappings, streams), event)
         return output
 
 
