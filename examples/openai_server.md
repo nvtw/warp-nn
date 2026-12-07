@@ -39,6 +39,22 @@ It also prints ready-to-copy terminal-chat and Aider commands for each address.
 On machines with multiple network interfaces, the detected preferred address may
 need replacing with the address of the interface shared with the client.
 
+## Qwen4 FP8
+
+Download Alibaba Cloud's official FP8 checkpoint (60.2 GB) and serve it on the
+local GPU.
+
+```bash
+hf download Qwen/Qwen4-35B-A3B-FP8 \
+  --local-dir ~/Models/warp-nn/Qwen/Qwen4-35B-A3B-FP8
+.venv/bin/python examples/openai_server.py \
+  ~/Models/warp-nn/Qwen/Qwen4-35B-A3B-FP8
+```
+
+The server defaults to a 32,768-token context. Qwen4 supports text chat,
+streaming, and tool calls with cached prompt reuse across turns. It currently
+serves one sequence at a time.
+
 ## Browser chat
 
 Open the printed browser URL on this PC or another PC on the same network. Paste

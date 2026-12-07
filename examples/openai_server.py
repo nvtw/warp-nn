@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Serve a local Qwen3.8, Muse-Glimmer, or Nemotron-3-Nano checkpoint.
+"""Serve a local Qwen3.8, Qwen4, Muse-Glimmer, or Nemotron-3-Nano checkpoint.
 
 Use ``unsloth/Qwen3.8-27B-GGUF``,
 ``esatapedico/Qwen3.8-27B-NVFP4-MTP-GGUF``,
+``Qwen/Qwen4-35B-A3B-FP8``,
 ``unsloth/Muse-Glimmer-30B-GGUF``,
 ``nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16``, or
 ``nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4`` on Hugging Face.
