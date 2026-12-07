@@ -155,17 +155,19 @@ class Qwen4SparseIndexer:
         self.keys_rotated = wp.empty_like(self.tensors["pooled"])
         self.rotate = _get_mrope_embedding_kernel(source.dtype)
 
-    def select(self, sequence_end, position_ids):
+    def select(self, sequence_end, position_ids, *, active_groups=None):
         tensors = self.tensors
         execute_operations(self.projection, tensors, self.shapes, self.device)
         projected = tensors["projected"]
-        query = tensors["query"].reshape((self.rows, self.heads * self.width))
-        wp.launch(
-            _split_last_axis_kernel,
-            query.shape,
-            inputs=[projected, query, 0],
-            device=self.device,
-        )
+        needs_scores = self.selector.has_competing_groups(active_groups)
+        if needs_scores:
+            query = tensors["query"].reshape((self.rows, self.heads * self.width))
+            wp.launch(
+                _split_last_axis_kernel,
+                query.shape,
+                inputs=[projected, query, 0],
+                device=self.device,
+            )
         wp.launch(
             _pool_index_keys,
             tensors["pooled"].shape,
@@ -184,8 +186,9 @@ class Qwen4SparseIndexer:
             inputs=[projected, sequence_end, self.tail],
             device=self.device,
         )
-        execute_operations(self.normalization, tensors, self.shapes, self.device)
-        for source, output, positions, rows, heads in (
+        normalization = self.normalization if needs_scores else self.normalization[1:]
+        execute_operations(normalization, tensors, self.shapes, self.device)
+        rotations = (
             (
                 tensors["normalized_query"],
                 self.query_rotated,
@@ -200,6 +203,9 @@ class Qwen4SparseIndexer:
                 self.group_count,
                 1,
             ),
+        )
+        for source, output, positions, rows, heads in (
+            rotations if needs_scores else rotations[1:]
         ):
             shape = (1, rows, heads, self.width)
             source_view = source.reshape(shape).transpose((0, 2, 1, 3))
@@ -228,7 +234,12 @@ class Qwen4SparseIndexer:
             ],
             device=self.device,
         )
-        return self.selector.select(self.query_rotated, self.compressed, sequence_end)
+        return self.selector.select(
+            self.query_rotated,
+            self.compressed,
+            sequence_end,
+            active_groups=active_groups,
+        )
 
 
 @lru_cache(maxsize=None)
@@ -330,34 +341,38 @@ class Qwen4SparseKeySelector:
             device=self.device,
         )
         self.counts = wp.empty(rows, dtype=wp.int32, device=self.device)
-        self.size = rows * max_groups
-        self.needs_sort = max_groups > self.group_budget
-        if self.needs_sort:
-            self.scores = wp.empty(2 * self.size, dtype=wp.float32, device=self.device)
-            self.groups = wp.empty(2 * self.size, dtype=wp.int32, device=self.device)
-            self.score_rows = self.scores[: self.size].reshape((rows, max_groups))
-            self.group_rows = self.groups[: self.size].reshape((rows, max_groups))
-            self.segment_starts = wp.array(
-                np.arange(rows + 1, dtype=np.int32) * max_groups, device=self.device
-            )
+        if self.has_competing_groups(max_groups):
+            size = rows * max_groups
+            self.scores = wp.empty(2 * size, dtype=wp.float32, device=self.device)
+            self.groups = wp.empty(2 * size, dtype=wp.int32, device=self.device)
+            self.segment_starts = {}
             self.tile_width, self.score_groups = _get_qsa_score_kernel(
                 dtype, heads, width
             )
-        else:
-            self.group_rows = None
 
-    def select(self, query, compressed_keys, sequence_end):
+    def has_competing_groups(self, active_groups):
+        groups = self.max_groups if active_groups is None else active_groups
+        return groups > self.group_budget
+
+    def select(self, query, compressed_keys, sequence_end, *, active_groups=None):
         """Return a fixed-width key index table and the valid prefix size of each row."""
         if query.shape != (self.rows * self.heads, self.width):
             raise ValueError("Invalid Qwen4 sparse index query shape")
         if compressed_keys.shape != (self.max_groups, self.width):
             raise ValueError("Invalid Qwen4 compressed index key shape")
-        if self.needs_sort:
+        groups = self.max_groups if active_groups is None else active_groups
+        if not 0 <= groups <= self.max_groups:
+            raise ValueError("Qwen4 active key groups exceed selector capacity")
+        group_rows = None
+        if self.has_competing_groups(groups):
+            size = self.rows * groups
+            score_rows = self.scores[:size].reshape((self.rows, groups))
+            group_rows = self.groups[:size].reshape((self.rows, groups))
             wp.launch_tiled(
                 self.score_groups,
                 dim=(
                     self.rows,
-                    (self.max_groups + self.tile_width - 1) // self.tile_width,
+                    (groups + self.tile_width - 1) // self.tile_width,
                 ),
                 inputs=[
                     query,
@@ -365,20 +380,30 @@ class Qwen4SparseKeySelector:
                     sequence_end,
                     self.group_size,
                     self.group_budget,
-                    self.score_rows,
-                    self.group_rows,
+                    score_rows,
+                    group_rows,
                 ],
                 block_dim=128,
                 device=self.device,
             )
-            wp.utils.segmented_sort_pairs(
-                self.scores, self.groups, self.size, self.segment_starts
-            )
+            if self.rows == 1:
+                wp.utils.radix_sort_pairs(self.scores, self.groups, size)
+            else:
+                segment_starts = self.segment_starts.get(groups)
+                if segment_starts is None:
+                    segment_starts = wp.array(
+                        np.arange(self.rows + 1, dtype=np.int32) * groups,
+                        device=self.device,
+                    )
+                    self.segment_starts[groups] = segment_starts
+                wp.utils.segmented_sort_pairs(
+                    self.scores, self.groups, size, segment_starts
+                )
         wp.launch(
             _expand_selected_groups,
             self.indices.shape,
             inputs=[
-                self.group_rows,
+                group_rows,
                 sequence_end,
                 self.group_size,
                 self.group_budget,

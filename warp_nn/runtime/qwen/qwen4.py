@@ -68,6 +68,7 @@ class _Qwen4Plan(QwenDecoderPlan):
         self.layers = []
         config = runner.config
         selector = None
+        self.active_groups = None
         if self.flash_prefill:
             self.flash_position_ids = self.position_ids.flatten()
         if runner.sparse_caches:
@@ -373,6 +374,21 @@ class Qwen4Runner(AutoregressiveRunner):
     def reset(self):
         super().reset()
         self._recent_tokens = ()
+
+    def _run(self, plan, graph_key=None):
+        if self.sparse_caches:
+            group_size = self.config["indexer_compress_ratio"]
+            groups = (self.sequence_length + plan.rows) // group_size
+            budget = self.config["indexer_budget"] // group_size
+            plan.active_groups = (
+                0
+                if groups <= budget
+                else min(
+                    self.cache_capacity // group_size, 1 << (groups - 1).bit_length()
+                )
+            )
+            graph_key = (graph_key, plan.active_groups)
+        return super()._run(plan, graph_key)
 
     def _stage_ngram(self, plan, token_ids):
         for index, table in self.ngram_tables.items():

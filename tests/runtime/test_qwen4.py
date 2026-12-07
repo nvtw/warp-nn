@@ -475,10 +475,12 @@ def test_qsa_compressed_state_matches_chunked_prefill():
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
-@pytest.mark.parametrize("capacity,end", [(2, 7), (37, 135)])
-def test_qsa_selection_keeps_causal_groups_and_incomplete_tail(capacity, end):
+@pytest.mark.parametrize(
+    "rows,capacity,end", [(4, 2, 7), (4, 37, 7), (4, 37, 135), (1, 37, 134)]
+)
+def test_qsa_selection_keeps_causal_groups_and_incomplete_tail(rows, capacity, end):
     rng = np.random.default_rng(34)
-    rows, heads, width, group_size, budget = 4, 4, 32, 4, 8
+    heads, width, group_size, budget = 4, 32, 4, 8
     query = rng.normal(size=(rows, heads, width)).astype(np.float16)
     keys = rng.normal(size=(capacity, width)).astype(np.float16)
     device = "cuda:0"
@@ -490,10 +492,11 @@ def test_qsa_selection_keeps_causal_groups_and_incomplete_tail(capacity, end):
         wp.array(keys, device=device),
         wp.array([end], dtype=wp.int32, device=device),
     )
-    indices, counts = selector.select(*args)
-    if selector.needs_sort:
+    active_groups = (end + 1) // group_size
+    indices, counts = selector.select(*args, active_groups=active_groups)
+    if selector.has_competing_groups(active_groups):
         with wp.ScopedCapture(device=device) as capture:
-            selector.select(*args)
+            selector.select(*args, active_groups=active_groups)
         wp.capture_launch(capture.graph)
     actual = indices.numpy()
     counts = counts.numpy().tolist()

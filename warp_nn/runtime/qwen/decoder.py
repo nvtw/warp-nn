@@ -467,7 +467,9 @@ class QwenDecoderPlan(QwenGatedDeltaPlan):
             sequence_end = self.runner.sequence_end
             if "indexer" in layer:
                 selected_keys, sequence_end = layer["indexer"].select(
-                    sequence_end, self.rope_position_ids
+                    sequence_end,
+                    self.rope_position_ids,
+                    active_groups=self.active_groups,
                 )
             _launch_partitioned_gqa(
                 layer["partitioned_attention"][self.attention_partitions],
