@@ -539,6 +539,25 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
                 )
             )
             if kind == "linear_attention":
+                if self.dflash_target_layers:
+                    attn = prefix + "linear_attn."
+                    a_name = attn + "in_proj_a.weight"
+                    b_name = attn + "in_proj_b.weight"
+                    a, b = self.weights[a_name], self.weights[b_name]
+                    if a.shape == b.shape and a.dtype == b.dtype:
+                        heads, hidden = a.shape
+                        gates = wp.empty(
+                            (2 * heads, hidden), dtype=a.dtype, device=self.device
+                        )
+                        wp.copy(gates[:heads], a)
+                        wp.copy(gates[heads:], b)
+                        self.weights.update(
+                            {
+                                a_name: gates[:heads],
+                                b_name: gates[heads:],
+                                attn + "in_proj_ab.weight": gates,
+                            }
+                        )
                 conv_width = (
                     2 * self.linear_key_heads * self.linear_key_size
                     + self.linear_value_heads * self.linear_value_size

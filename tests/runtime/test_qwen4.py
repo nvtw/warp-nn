@@ -575,7 +575,9 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
     )
     dflash.prefill(prefix)
     block = [7, 5, 6, 8]
-    verified = dflash._verify_rows(dflash._verification_plan(4), block).numpy()
+    verifier = dflash._verification_plan(4)
+    assert any("ab" in layer for layer in verifier.layers)
+    verified = dflash._verify_rows(verifier, block).numpy()
     dflash.prefill(prefix)
     sequential = np.concatenate([dflash.decode(token).numpy() for token in block])
     np.testing.assert_array_equal(verified, sequential)

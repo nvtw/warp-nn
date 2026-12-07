@@ -52,12 +52,24 @@ class QwenGatedDeltaPlan:
         layer["z"] = self._linear(
             f"layer.{index}.z", x, attn + "in_proj_z.weight", projection_q8_cache
         )
-        layer["a"] = self._linear(
-            f"layer.{index}.a", x, attn + "in_proj_a.weight", projection_q8_cache
-        )
-        layer["b"] = self._linear(
-            f"layer.{index}.b", x, attn + "in_proj_b.weight", projection_q8_cache
-        )
+        gates = attn + "in_proj_ab.weight"
+        heads = self.runner.linear_value_heads
+        # Packing must preserve the projection's reduction order.
+        if (
+            gates in self.tensors
+            and getattr(self, "stable_rows", False)
+            and self.rows in (1, 2, 4, 8)
+            and not 16 <= heads < 32
+        ):
+            layer["ab"] = self._linear(f"layer.{index}.ab", x, gates)
+        else:
+            for name in ("a", "b"):
+                layer[name] = self._linear(
+                    f"layer.{index}.{name}",
+                    x,
+                    attn + f"in_proj_{name}.weight",
+                    projection_q8_cache,
+                )
         qk_heads = 2 * self.runner.linear_key_heads
         key_size = self.runner.linear_key_size
         qk_width = qk_heads * key_size
@@ -147,12 +159,23 @@ class QwenGatedDeltaPlan:
             block_dim=layer["lp_block"],
             device=self.device,
         )
+        if "ab" in layer:
+            op = layer["ab"]
+            self._execute_op(op)
+            projected = self.tensors[op.outputs[0]]
+            heads = self.runner.linear_value_heads
+            a, b = projected[:, :heads], projected[:, heads:]
+        else:
+            a_op, b_op = layer["a"], layer["b"]
+            self._execute_op(a_op)
+            self._execute_op(b_op)
+            a, b = self.tensors[a_op.outputs[0]], self.tensors[b_op.outputs[0]]
         wp.launch(
             _prepare_gated_delta_kernel,
             dim=layer["decay"].shape,
             inputs=[
-                self.tensors[layer["a"].outputs[0]],
-                self.tensors[layer["b"].outputs[0]],
+                a,
+                b,
                 self.runner.weights[
                     f"model.language_model.layers.{index}.linear_attn.A_log"
                 ],
@@ -187,7 +210,7 @@ class QwenGatedDeltaPlan:
         self._execute_op(layer["output"])
 
     def _execute_linear_attention_batch(self, layer: dict, index: int) -> None:
-        for name in ("qkv", "z", "a", "b"):
+        for name in ("qkv", "z"):
             self._execute_op(layer[name])
         qkv = self.tensors[layer["qkv"].outputs[0]]
         wp.launch(
@@ -246,7 +269,7 @@ class QwenGatedDeltaPlan:
         if self.decode_batch:
             self._execute_linear_attention_batch(layer, index)
             return
-        for name in ("qkv", "z", "a", "b"):
+        for name in ("qkv", "z"):
             self._execute_op(layer[name])
         qkv = self.tensors[layer["qkv"].outputs[0]]
         _launch_causal_conv_rows(
