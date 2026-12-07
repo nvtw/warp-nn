@@ -306,6 +306,23 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
     assert runner.sample_greedy(logits) == int(actual.argmax())
     np.testing.assert_allclose(runner.prefill(tokens).numpy(), expected)
 
+    # The draft crosses compressed-key groups. Reject its tail, replace it,
+    # and check the outputs against ordinary decoding through those positions.
+    prefix = tokens[:3]
+    proposals = [*tokens[3:5], 15, 18]
+    verifier = type(plan)(runner, len(proposals), all_logits=True)
+    runner.prefill(prefix)
+    verified = runner._verify_rows(verifier, proposals).numpy()
+    runner._commit_verified_rows(verifier, proposals[:2])
+    assert runner.sequence_length == 5
+    after_rollback = [runner.decode(token).numpy() for token in tokens[5:]]
+    runner.prefill(prefix)
+    sequential = [runner.decode(token).numpy() for token in tokens[3:]]
+    np.testing.assert_allclose(
+        verified[:, :2], np.concatenate(sequential[:2], axis=1), atol=2e-3, rtol=5e-2
+    )
+    np.testing.assert_allclose(after_rollback, sequential[2:], atol=2e-3, rtol=5e-2)
+
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
 @pytest.mark.parametrize(

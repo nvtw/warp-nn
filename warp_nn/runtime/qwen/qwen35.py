@@ -29,7 +29,6 @@ from warp_nn.runtime.kernels import (
     _get_gather_q2_k_rows_kernel,
     _overlay_embedding_rows_kernel,
     _set_sequence_end,
-    _update_conv_rows_state_kernel,
 )
 from warp_nn.runtime.operators import (
     Operation,
@@ -1121,15 +1120,7 @@ class Qwen35Runner(AutoregressiveRunner):
         for layer in verifier.layers:
             if layer["type"] != "linear_attention":
                 continue
-            index = layer["index"]
-            wp.copy(self.recurrent_states[index], layer["state_history"][valid - 1])
-            qkv = verifier.tensors[layer["qkv"].outputs[0]][:valid]
-            wp.launch(
-                _update_conv_rows_state_kernel,
-                dim=qkv.shape[1],
-                inputs=[qkv, self.conv_states[index]],
-                device=self.device,
-            )
+            verifier._restore_linear_prefix(layer, layer["index"], valid)
         self.sequence_length = base + valid
         self.sequence_end.assign(np.asarray([self.sequence_length - 1], dtype=np.int32))
 

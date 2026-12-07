@@ -22,6 +22,17 @@ from warp_nn.runtime.kernels import (
 class QwenGatedDeltaPlan:
     """Build per-layer projections and apply Qwen Gated DeltaNet state updates."""
 
+    def _restore_linear_prefix(self, layer, index, rows):
+        state = self.runner.recurrent_states[index]
+        wp.copy(state, layer["state_history"][rows - 1])
+        qkv = self.tensors[layer["qkv"].outputs[0]][:rows]
+        wp.launch(
+            _update_conv_rows_state_kernel,
+            dim=qkv.shape[1],
+            inputs=[qkv, self.runner.conv_states[index]],
+            device=self.device,
+        )
+
     def _build_linear_attention(
         self,
         layer: dict,

@@ -13,7 +13,11 @@ import warp as wp
 from warp_nn.runtime._cublas import try_create_cublas
 from warp_nn.runtime.autoregressive import AutoregressiveRunner
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
-from warp_nn.runtime.kernels import _gather_rows_kernel
+from warp_nn.runtime.kernels import (
+    _gather_rows_kernel,
+    _set_sequence_end,
+    _update_conv_rows_state_kernel,
+)
 from warp_nn.runtime.operators import (
     LinearPlan,
     _allocate_partitioned_gqa,
@@ -46,11 +50,12 @@ def _repeat_embedding(embedding: wp.array3d[Any], residual: wp.array2d[Any]):
 class _Qwen4Plan(QwenDecoderPlan):
     """Fixed-row execution over the runner's persistent token state."""
 
-    all_logits = decode_batch = mapped_state = False
+    decode_batch = mapped_state = False
 
-    def __init__(self, runner, rows):
+    def __init__(self, runner, rows, *, all_logits=False):
         self.runner = weakref.proxy(runner)
         self.rows, self.device, self.dtype = rows, runner.device, runner.dtype
+        self.all_logits = all_logits
         self.flash_prefill = rows >= 256 and not runner.sparse_caches
         self.input_ids = wp.empty((1, rows), dtype=wp.int64, device=self.device)
         self.position_ids = wp.empty_like(self.input_ids)
@@ -157,7 +162,10 @@ class _Qwen4Plan(QwenDecoderPlan):
                         cublas=runner.cublas,
                     )
             reuse_operation_outputs(
-                layer, self.tensors, self._layer_buffer_pool["attention"]
+                layer,
+                self.tensors,
+                self._layer_buffer_pool["attention"],
+                preserved_roles=("qkv",) if all_logits else (),
             )
             mlp_mix = Qwen4GatedResidual(
                 self.residual,
@@ -184,10 +192,19 @@ class _Qwen4Plan(QwenDecoderPlan):
             **mixer_options,
         )
         self.output_head = LinearPlan(
-            self.final_mix.mixed[-1:],
+            self.final_mix.mixed if all_logits else self.final_mix.mixed[-1:],
             runner.weights["lm_head.weight"],
             cublas=runner.cublas,
         )
+        if all_logits:
+            self.conv_snapshots = {
+                index: wp.empty_like(state)
+                for index, state in runner.conv_states.items()
+            }
+            self.tail_snapshots = {
+                index: wp.empty_like(tail)
+                for index, (_, tail) in runner.sparse_caches.items()
+            }
         self._capture_ready = False
 
     def execute(self):
@@ -216,7 +233,33 @@ class _Qwen4Plan(QwenDecoderPlan):
             layer["mlp_mix"].mix()
             layer["mlp_mix"].inject(layer["experts"].execute(), self.residual)
         self.final_mix.mix()
-        return self.output_head.execute().reshape((1, 1, self.runner.vocab_size))
+        return self.output_head.execute().reshape((1, -1, self.runner.vocab_size))
+
+    def snapshot_prefix(self):
+        for index, snapshot in self.conv_snapshots.items():
+            wp.copy(snapshot, self.runner.conv_states[index])
+        for index, snapshot in self.tail_snapshots.items():
+            wp.copy(snapshot, self.runner.sparse_caches[index][1])
+
+    def restore_prefix(self, rows):
+        for index, snapshot in self.conv_snapshots.items():
+            wp.copy(self.runner.conv_states[index], snapshot)
+        for index, layer in enumerate(self.layers):
+            if layer["kind"] == "linear_attention":
+                self._restore_linear_prefix(layer, index, rows)
+            if "ple" in layer:
+                ple = layer["ple"]
+                inputs = ple.tensors["conv_input"][:rows]
+                wp.launch(
+                    _update_conv_rows_state_kernel,
+                    inputs.shape[1],
+                    inputs=[inputs, ple.state],
+                    device=self.device,
+                )
+            if "indexer" in layer:
+                indexer = layer["indexer"]
+                wp.copy(indexer.tail, self.tail_snapshots[index])
+                indexer.update_tail(self.runner.sequence_end, rows)
 
 
 class Qwen4Runner(AutoregressiveRunner):
@@ -422,6 +465,23 @@ class Qwen4Runner(AutoregressiveRunner):
                 -self._ngram_context :
             ]
 
+    def _verify_rows(self, plan, token_ids):
+        plan.snapshot_prefix()
+        self._stage_ngram(plan, token_ids)
+        return self._stage_rows(plan, token_ids)
+
+    def _commit_verified_rows(self, plan, token_ids):
+        if len(token_ids) < plan.rows:
+            self.sequence_length -= plan.rows - len(token_ids)
+            wp.launch(
+                _set_sequence_end,
+                dim=1,
+                inputs=[self.sequence_end, self.sequence_length - 1],
+                device=self.device,
+            )
+            plan.restore_prefix(len(token_ids))
+        self._remember(token_ids)
+
     def _stage_one(self, token_id, embeddings=None, positions=(), token_offset=0):
         if not 0 <= token_id < self.vocab_size:
             raise ValueError("Qwen4 token is outside the vocabulary")
@@ -433,7 +493,7 @@ class Qwen4Runner(AutoregressiveRunner):
     def _stage_many(self, token_ids, embeddings=None, positions=(), token_offset=0):
         plan = self._plan_for_rows(len(token_ids))
         self._stage_ngram(plan, token_ids)
-        logits = super()._stage_many(token_ids, embeddings, positions, token_offset)
+        logits = self._stage_rows(plan, token_ids, embeddings, positions, token_offset)
         self._remember(token_ids)
         return logits
 

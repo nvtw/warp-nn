@@ -289,8 +289,23 @@ class AutoregressiveRunner:
     def _stage_many(
         self, token_ids: Sequence[int], embeddings=None, positions=(), token_offset=0
     ) -> wp.array:
-        rows = len(token_ids)
-        plan = self._plan_for_rows(rows)
+        return self._stage_rows(
+            self._plan_for_rows(len(token_ids)),
+            token_ids,
+            embeddings,
+            positions,
+            token_offset,
+        )
+
+    def _stage_rows(
+        self,
+        plan,
+        token_ids: Sequence[int],
+        embeddings=None,
+        positions=(),
+        token_offset=0,
+    ) -> wp.array:
+        rows = plan.rows
         end = self.sequence_length + rows
         plan.input_ids.assign(np.asarray(token_ids, dtype=np.int64)[None, :])
         plan.position_ids.assign(

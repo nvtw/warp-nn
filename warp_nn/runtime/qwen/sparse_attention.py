@@ -180,12 +180,7 @@ class Qwen4SparseIndexer:
             ],
             device=self.device,
         )
-        wp.launch(
-            _update_index_tail,
-            (min(self.rows, self.tail.shape[0]), self.width),
-            inputs=[projected, sequence_end, self.tail],
-            device=self.device,
-        )
+        self.update_tail(sequence_end, self.rows)
         normalization = self.normalization if needs_scores else self.normalization[1:]
         execute_operations(normalization, tensors, self.shapes, self.device)
         rotations = (
@@ -239,6 +234,14 @@ class Qwen4SparseIndexer:
             self.compressed,
             sequence_end,
             active_groups=active_groups,
+        )
+
+    def update_tail(self, sequence_end, rows):
+        wp.launch(
+            _update_index_tail,
+            (min(rows, self.tail.shape[0]), self.width),
+            inputs=[self.tensors["projected"][:rows], sequence_end, self.tail],
+            device=self.device,
         )
 
 
