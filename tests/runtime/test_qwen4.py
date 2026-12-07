@@ -3,11 +3,13 @@
 
 import base64
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import warp as wp
 
+from examples.qwen_chat import _prepare_chat_prompt
 from tests.utilities import write_safetensors
 from warp_nn.runtime import (
     Qwen4Runner,
@@ -16,6 +18,7 @@ from warp_nn.runtime import (
     create_tokenizer,
 )
 from warp_nn.runtime.chat import ChatEncodingCache
+from warp_nn.runtime.autoregressive import AutoregressiveRunner, PromptCancelled
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
 from warp_nn.runtime.operators import _allocate_partitioned_gqa, _launch_partitioned_gqa
@@ -31,6 +34,23 @@ from warp_nn.runtime.qwen.sparse_attention import (
     Qwen4SparseIndexer,
     Qwen4SparseKeySelector,
 )
+
+
+def test_prompt_prefill_cancellation_stops_at_the_next_chunk():
+    runner = AutoregressiveRunner()
+    runner.conv_states = {}
+    runner.recurrent_states = {}
+    runner.cache_capacity = 8
+    runner.prefill_chunk_size = 2
+    chunks = []
+    runner._stage_many = lambda tokens, *_: chunks.append(tokens)
+    with (
+        runner.interruptible_prefill(lambda: bool(chunks)),
+        pytest.raises(PromptCancelled),
+    ):
+        runner.prefill([1, 2, 3, 4])
+    assert chunks == [[1, 2]]
+    runner._check_prefill_cancelled()
 
 
 def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
@@ -114,6 +134,29 @@ def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
         tool_vision.token_ids[tool_vision.feature_starts[0]]
         == controls["<|image_pad|>"]
     )
+
+    media_encodes = []
+
+    def encode_media(messages, **options):
+        media_encodes.append(messages)
+        return vision
+
+    processor = SimpleNamespace(tokenizer=tokenizer, encode_chat=encode_media)
+    encoder = ChatEncodingCache(tokenizer)
+    previous = [
+        {"role": "user", "content": [{"type": "image", "image": "already-seen.png"}]}
+    ]
+    initial, _ = _prepare_chat_prompt(processor, encoder, previous, {}, [])
+    generated = tokenizer.encode("OK", allow_special=False) + [tokenizer.eos_token_id]
+    encoder.extend_raw(generated)
+    assistant = {"role": "assistant", "content": "OK", "_raw_token_ids": generated}
+    suffix = [{"role": "user", "content": "Describe it in more detail."}]
+    gpu_prefix = initial + generated[:-1]
+    extended, prompt = _prepare_chat_prompt(
+        processor, encoder, [*previous, assistant, *suffix], {}, gpu_prefix
+    )
+    assert extended[: len(gpu_prefix)] == gpu_prefix
+    assert prompt is None and len(media_encodes) == 1
 
     tools = [
         {"name": "write", "parameters": {"properties": {"body": {"type": "string"}}}}

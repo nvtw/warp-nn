@@ -37,6 +37,7 @@ mode's extra instruction unless explicitly requested.
 import argparse
 import atexit
 import codecs
+from contextlib import nullcontext
 import json
 import os
 import shlex
@@ -49,6 +50,7 @@ import numpy as np
 
 from warp_nn.runtime import (
     create_multimodal_processor,
+    QwenMultimodalProcessor,
     create_text_runner,
     create_tokenizer,
 )
@@ -60,6 +62,7 @@ from warp_nn.runtime.chat import (
     ReasoningStream,
     split_tool_prefix,
 )
+from warp_nn.runtime.autoregressive import PromptCancelled
 from warp_nn.runtime.services.coding_tools import (
     CodingTools,
     OpenedImage,
@@ -258,6 +261,33 @@ def _generate(
 
 def _show_tool_result(result):
     print(result)
+
+
+def _prepare_chat_prompt(
+    processor, encoder, messages, options, cached_ids, cancelled=None
+):
+    if cancelled is not None and cancelled():
+        raise PromptCancelled()
+    if processor is None:
+        return encoder.encode_chat(messages, use_local_tokens=True, **options), None
+    media_options = (
+        {**options, "cancelled": cancelled}
+        if isinstance(processor, QwenMultimodalProcessor)
+        else options
+    )
+    if callable(getattr(processor.tokenizer, "encode_chat_suffix", None)):
+        if cached_ids:
+            continued = encoder.try_local_continuation(messages, **options)
+            if (
+                continued is not None
+                and len(cached_ids) < len(continued)
+                and continued[: len(cached_ids)] == cached_ids
+            ):
+                return continued, None
+        prompt = processor.encode_chat(messages, **media_options)
+        return encoder.remember_tokens(messages, options, prompt.token_ids), prompt
+    prompt = processor.encode_chat(messages, **media_options)
+    return list(prompt.token_ids), prompt
 
 
 def _parse_image_command(command):
@@ -833,18 +863,21 @@ def main(argv=None, *, coding_agent=False):
                     "tools": coding_tools.schemas if coding_tools else None,
                     "reasoning_effort": args.reasoning_effort,
                 }
-                multimodal_prompt = (
-                    processor.encode_chat(messages, **encode_options)
-                    if processor
-                    else None
-                )
-                token_ids = (
-                    list(multimodal_prompt.token_ids)
-                    if multimodal_prompt
-                    else chat_encoder.encode_chat(
-                        messages, use_local_tokens=True, **encode_options
+                try:
+                    token_ids, multimodal_prompt = _prepare_chat_prompt(
+                        processor,
+                        chat_encoder,
+                        messages,
+                        encode_options,
+                        cached_ids,
+                        cancelled=cancel.cancelled.is_set,
                     )
-                )
+                except PromptCancelled:
+                    cached_ids.clear()
+                    cached_media_count = 0
+                    chat_encoder.reset()
+                    print("[Cancelled.]")
+                    break
                 if (
                     coding_tools
                     and processor is None
@@ -892,12 +925,29 @@ def main(argv=None, *, coding_agent=False):
                 media_count = (
                     len(multimodal_prompt.media) if multimodal_prompt is not None else 0
                 )
-                if prefix_is_cached and media_count == cached_media_count:
-                    logits = runner.append(token_ids[len(cached_ids) :])
-                elif multimodal_prompt is not None and multimodal_prompt.media:
-                    logits = runner.prefill_multimodal(multimodal_prompt)
-                else:
-                    logits = runner.prefill(token_ids)
+                if processor is not None and multimodal_prompt is None:
+                    media_count = cached_media_count
+                interruptible = getattr(runner, "interruptible_prefill", None)
+                try:
+                    with (
+                        interruptible(cancel.cancelled.is_set)
+                        if interruptible is not None
+                        else nullcontext()
+                    ):
+                        if prefix_is_cached and media_count == cached_media_count:
+                            logits = runner.append(token_ids[len(cached_ids) :])
+                        elif multimodal_prompt is not None and multimodal_prompt.media:
+                            logits = runner.prefill_multimodal(multimodal_prompt)
+                        else:
+                            logits = runner.prefill(token_ids)
+                        if cancel.cancelled.is_set():
+                            raise PromptCancelled()
+                except PromptCancelled:
+                    cached_ids.clear()
+                    cached_media_count = 0
+                    chat_encoder.reset()
+                    print("[Cancelled.]")
+                    break
                 cached_ids = list(token_ids)
                 cached_media_count = media_count
                 cache_limit = args.cache_capacity - len(token_ids)
@@ -924,7 +974,9 @@ def main(argv=None, *, coding_agent=False):
                     hide_reasoning=thinking,
                     tools=coding_tools.schemas if coding_tools else None,
                 )
-                if processor is None:
+                if processor is None or callable(
+                    getattr(tokenizer, "encode_chat_suffix", None)
+                ):
                     chat_encoder.extend_raw(generated)
                 print()
                 if cancel.cancelled.is_set():

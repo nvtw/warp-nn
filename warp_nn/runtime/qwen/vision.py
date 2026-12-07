@@ -14,6 +14,7 @@ import numpy as np
 import warp as wp
 
 from ..formats.gguf import GGUFArchive
+from ..autoregressive import PromptCancelled
 from ..kernels import _cast_kernel_for_dtypes, _set_sequence_end
 from ..operators import Operation, execute_operations, plan_linear
 from ..weights import MappedWeightArchive
@@ -906,7 +907,7 @@ class QwenMultimodalProcessor:
         self.video_pad_id = int(video_pad[0])
 
     def encode_chat(
-        self, messages: Sequence[Mapping[str, object]], **kwargs
+        self, messages: Sequence[Mapping[str, object]], *, cancelled=None, **kwargs
     ) -> QwenMultimodalPrompt:
         media = []
         transformed = []
@@ -918,6 +919,8 @@ class QwenMultimodalProcessor:
                 continue
             pieces = []
             for item in content:
+                if cancelled is not None and cancelled():
+                    raise PromptCancelled()
                 if not isinstance(item, Mapping):
                     raise ValueError("multimodal content entries must be objects")
                 kind = item.get("type")
@@ -1050,6 +1053,7 @@ class QwenVisionRunner:
         self.reset()
         encoded = []
         for media in prompt.media:
+            self._check_prefill_cancelled()
             output = self._vision_encoder().encode(media)
             if output.shape[1] != self.hidden_size:
                 raise ValueError(
@@ -1069,6 +1073,7 @@ class QwenVisionRunner:
         logits = None
         start = 0
         while start < len(prompt.token_ids):
+            self._check_prefill_cancelled()
             remaining = len(prompt.token_ids) - start
             rows = min(self.prefill_chunk_size, 1 << (remaining.bit_length() - 1))
             plan = self._multimodal_plan_for_rows(rows)

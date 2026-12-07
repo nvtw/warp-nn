@@ -218,16 +218,10 @@ class ChatEncodingCache:
     ) -> list[int]:
         """Return exact chat IDs, reusing an unchanged rendered prefix when possible."""
         if self._encode_suffix is not None:
-            assistant = len(self._messages)
-            if (
-                use_local_tokens
-                and self._raw_completion
-                and assistant + 1 < len(messages)
-                and messages[assistant].get("_raw_token_ids") == self._raw_completion
-            ):
-                return self.encode_continuation(
-                    messages[: assistant + 1], messages[assistant + 1 :], **kwargs
-                )
+            if use_local_tokens:
+                continued = self.try_local_continuation(messages, **kwargs)
+                if continued is not None:
+                    return continued
             return self.remember_tokens(
                 messages, kwargs, self.tokenizer.encode_chat(messages, **kwargs)
             )
@@ -270,6 +264,21 @@ class ChatEncodingCache:
                     [*prefix, *suffix],
                     kwargs,
                     [*self._token_ids, *self._raw_completion, *tail],
+                )
+        return None
+
+    def try_local_continuation(self, messages, **kwargs):
+        """Reuse a local assistant turn followed by text-only messages."""
+        assistant = len(self._messages)
+        if (
+            self._raw_completion
+            and assistant + 1 < len(messages)
+            and messages[assistant].get("_raw_token_ids") == self._raw_completion
+        ):
+            suffix = messages[assistant + 1 :]
+            if not any(isinstance(message.get("content"), list) for message in suffix):
+                return self.try_token_continuation(
+                    messages[: assistant + 1], suffix, **kwargs
                 )
         return None
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 
 import numpy as np
 import warp as wp
@@ -27,6 +28,10 @@ from warp_nn.runtime.operators import (
 
 class _PlanMemoryError(MemoryError):
     pass
+
+
+class PromptCancelled(InterruptedError):
+    """The caller interrupted prompt preparation."""
 
 
 def _cuda_storage_intervals(
@@ -82,6 +87,20 @@ def _storage_bytes(value, excluded=()) -> int:
 
 class AutoregressiveRunner:
     _sample_rows = 16
+    _prefill_cancelled = None
+
+    @contextmanager
+    def interruptible_prefill(self, cancelled):
+        previous = self._prefill_cancelled
+        self._prefill_cancelled = cancelled
+        try:
+            yield
+        finally:
+            self._prefill_cancelled = previous
+
+    def _check_prefill_cancelled(self):
+        if self._prefill_cancelled is not None and self._prefill_cancelled():
+            raise PromptCancelled()
 
     def _initialize_sampling(self) -> None:
         """Allocate the fixed device and bounded host buffers used by sampling."""
@@ -372,6 +391,7 @@ class AutoregressiveRunner:
         denied_rows = set()
         start = 0
         while start < len(token_ids):
+            self._check_prefill_cancelled()
             remaining = len(token_ids) - start
             rows = min(self.prefill_chunk_size, 1 << (remaining.bit_length() - 1))
             if rows in denied_rows:
