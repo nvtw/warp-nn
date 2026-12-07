@@ -31,7 +31,6 @@ from warp_nn.runtime._cuda import (
     expand_int4x4_low,
     get_bidirectional_attention_d128,
     get_d256_gqa6_split_attention,
-    get_grouped_decode_projection,
     get_nvfp4_mma_projection,
     get_small_batch_grouped_projection,
     get_prefill_mma_projection,
@@ -151,31 +150,6 @@ def _create_linear_vector_kernel(dtype: type):
 def _get_linear_vector_kernel(dtype: type):
     """Return a cached small-batch dense projection kernel."""
     return _create_linear_vector_kernel(dtype)
-
-
-def _create_grouped_decode_linear_kernel(dtype: type):
-    """Build a single-token projection sharing activations across eight outputs."""
-    DTYPE = dtype
-    project = get_grouped_decode_projection(dtype)
-
-    @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-    def kernel(
-        x: wp.array2d(dtype=DTYPE),
-        weight: wp.array2d(dtype=DTYPE),
-        output: wp.array2d(dtype=DTYPE),
-        inner: int,
-    ):
-        typed_zero = DTYPE(0.0)  # noqa: F841 - retain dtype in the Warp closure
-        wp.static(project)(x, weight, output, wp.tid(), inner)
-
-    kernel.module.options["enable_backward"] = False
-    return kernel
-
-
-@lru_cache(maxsize=None)
-def _get_grouped_decode_linear_kernel(dtype: type):
-    """Return the cached eight-output single-token projection kernel."""
-    return _create_grouped_decode_linear_kernel(dtype)
 
 
 def _create_small_batch_grouped_linear_kernel(

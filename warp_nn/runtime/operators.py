@@ -36,7 +36,6 @@ from warp_nn.runtime.kernels import (
     _GEMM_CONFIG,
     _GEMM_TRANSB_TILED_KERNEL,
     _gather_block_quantized_int8_kernel,
-    _get_grouped_decode_linear_kernel,
     _get_small_batch_grouped_linear_kernel,
     _get_bidirectional_gqa_attention_kernel,
     _get_relative_bidirectional_attention_kernel,
@@ -415,14 +414,6 @@ def _exec_linear(op, tensors, shapes, device):
                 block_dim=op.attrs["_mma_block_dim"],
                 device=device,
             )
-        elif op.attrs.get("_grouped_decode_kernel"):
-            wp.launch(
-                op.attrs["_kernel"],
-                dim=(weight.shape[0] // 8) * 32,
-                inputs=[x, weight, output, op.attrs["_inner"]],
-                block_dim=128,
-                device=device,
-            )
         elif op.attrs.get("_small_batch_grouped_kernel"):
             outputs_per_group = op.attrs["_small_batch_outputs_per_group"]
             wp.launch(
@@ -715,11 +706,10 @@ def plan_linear(
         (stable_rows and columns >= 32)
         or (wide and rows in (2, 4, 8) and op.attrs.get("_small_batch_decode"))
     )
-    if grouped_decode:
-        op.attrs["_kernel"] = _get_grouped_decode_linear_kernel(dtype)
-        op.attrs["_grouped_decode_kernel"] = True
-    elif small_batch_grouped:
-        if stable_rows:
+    if grouped_decode or small_batch_grouped:
+        if grouped_decode:
+            outputs_per_group = 8
+        elif stable_rows:
             outputs_per_group = 4 if columns >= 1024 and columns % 4 == 0 else 1
         else:
             outputs_per_group = int(op.attrs.get("_small_batch_outputs_per_group", 8))
