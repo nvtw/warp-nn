@@ -190,6 +190,87 @@ def _get_expert_projection(dtype, block_shape):
 
 
 @wp.kernel(enable_backward=False, module="unique")
+def _group_expert_routes(
+    indices: wp.array2d[wp.int32],
+    counts: wp.array1d[wp.int32],
+    routes: wp.array2d[wp.int32],
+):
+    row, slot = wp.tid()
+    expert = indices[row, slot]
+    position = wp.atomic_add(counts, expert, 1)
+    routes[expert, position] = row * indices.shape[1] + slot
+
+
+@lru_cache(maxsize=None)
+def _get_grouped_expert_projection(dtype, block_shape):
+    packed = block_shape is not None
+    weight_dtype = wp.uint8 if packed else dtype
+    block_rows, block_columns = block_shape or (128, 128)
+    tile_m, tile_n, tile_k = 16, min(64, block_rows), min(64, block_columns)
+
+    @wp.func
+    def mask(route: int, offset: int, valid: int):
+        return route if offset < valid else -1
+
+    @wp.func
+    def source_row(route: int, divisor: int):
+        return route // divisor if route >= 0 else -1
+
+    @wp.func
+    def dequantize(value: weight_dtype, scale: wp.float32):
+        if wp.static(packed):
+            return dtype(_decode_e4m3(value) * scale)
+        return dtype(value)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def project(
+        x: wp.array2d(dtype=dtype),
+        counts: wp.array1d[wp.int32],
+        routes: wp.array2d[wp.int32],
+        divisor: int,
+        weights: wp.array3d(dtype=weight_dtype),
+        scales: wp.array3d[wp.float32],
+        output: wp.array2d(dtype=dtype),
+    ):
+        expert, output_tile = wp.tid()
+        count = counts[expert]
+        column = output_tile * tile_n
+        for start in range(0, count, tile_m):
+            route = wp.tile_map(
+                mask,
+                wp.tile_load(routes[expert], shape=(tile_m,), offset=(start,)),
+                wp.tile_arange(tile_m, dtype=wp.int32),
+                count - start,
+            )
+            rows = wp.tile_map(source_row, route, divisor)
+            result = wp.tile_zeros(shape=(tile_m, tile_n), dtype=wp.float32)
+            for offset in range(0, x.shape[1], tile_k):
+                activations = wp.tile_load_indexed(
+                    x, indices=rows, shape=(tile_m, tile_k), offset=(0, offset), axis=0
+                )
+                values = wp.tile_load(
+                    weights[expert], shape=(tile_n, tile_k), offset=(column, offset)
+                )
+                scale = wp.float32(1.0)
+                if wp.static(packed):
+                    scale = scales[
+                        expert, column // block_rows, offset // block_columns
+                    ]
+                decoded = wp.tile_map(dequantize, values, scale)
+                wp.tile_matmul(activations, wp.tile_transpose(decoded), result)
+            wp.tile_store_indexed(
+                output,
+                indices=route,
+                t=wp.tile_astype(result, dtype=dtype),
+                offset=(0, column),
+                axis=0,
+            )
+
+    project.module.options["enable_backward"] = False
+    return tile_n, project
+
+
+@wp.kernel(enable_backward=False, module="unique")
 def _sum_experts(
     routed: wp.array3d[Any],
     probabilities: wp.array2d[wp.float32],
@@ -281,7 +362,18 @@ class QwenMoEPlan:
             raise ValueError(
                 "Unquantized expert weights must match the activation dtype"
             )
-        self.tile_out, self.project = _get_expert_projection(x.dtype, block_shape)
+        self.grouped = rows >= 64 and (
+            block_shape is None
+            or all(block % min(64, block) == 0 for block in block_shape)
+        )
+        if self.grouped:
+            self.counts = wp.empty(experts, dtype=wp.int32, device=x.device)
+            self.routes = wp.empty((experts, rows), dtype=wp.int32, device=x.device)
+            self.tile_out, self.project = _get_grouped_expert_projection(
+                x.dtype, block_shape
+            )
+        else:
+            self.tile_out, self.project = _get_expert_projection(x.dtype, block_shape)
         self.up_output = wp.empty(
             (rows, top_k, 2 * intermediate), dtype=x.dtype, device=x.device
         )
@@ -307,12 +399,27 @@ class QwenMoEPlan:
         self.output = wp.empty_like(x)
 
     def _project(self, x, weights, scales, output):
+        tiles = (output.shape[2] + self.tile_out - 1) // self.tile_out
+        if self.grouped:
+            wp.launch_tiled(
+                self.project,
+                dim=(self.counts.size, tiles),
+                inputs=[
+                    x.reshape((-1, x.shape[2])),
+                    self.counts,
+                    self.routes,
+                    self.indices.shape[1] // x.shape[1],
+                    weights,
+                    scales,
+                    output.reshape((-1, output.shape[2])),
+                ],
+                block_dim=128,
+                device=self.device,
+            )
+            return
         wp.launch_tiled(
             self.project,
-            dim=(
-                *output.shape[:2],
-                (output.shape[2] + self.tile_out - 1) // self.tile_out,
-            ),
+            dim=(*output.shape[:2], tiles),
             inputs=[x, self.indices, weights, scales, output],
             block_dim=128,
             device=self.device,
@@ -327,6 +434,14 @@ class QwenMoEPlan:
             block_dim=min(self.router_width, 256),
             device=self.device,
         )
+        if self.grouped:
+            self.counts.zero_()
+            wp.launch(
+                _group_expert_routes,
+                self.indices.shape,
+                inputs=[self.indices, self.counts, self.routes],
+                device=self.device,
+            )
         self._project(self.input_rows, self.up, self.up_scales, self.up_output)
         self._project(
             self.activation.execute(), self.down, self.down_scales, self.down_output

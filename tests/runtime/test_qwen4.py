@@ -263,10 +263,12 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
-@pytest.mark.parametrize("packed", [False, True])
-def test_qwen4_moe_matches_selected_expert_reference(tmp_path, packed):
+@pytest.mark.parametrize(
+    "packed,rows", [(False, 3), (True, 3), (True, 64), (False, 64)]
+)
+def test_qwen4_moe_matches_selected_expert_reference(tmp_path, packed, rows):
     rng = np.random.default_rng(47)
-    rows, hidden, width, experts = 3, 32, 16, 5
+    hidden, width, experts = 32, 16, 5
 
     def rand(shape):
         return rng.normal(0, 0.2, size=shape).astype(np.float16)
