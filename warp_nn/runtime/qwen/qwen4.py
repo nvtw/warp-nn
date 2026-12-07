@@ -41,6 +41,8 @@ from warp_nn.utils.device import parse_device
 
 _TEXT = "model.language_model."
 _EMBED = _TEXT + "embed_tokens.weight"
+_MTP = "mtp."
+_MTP_LAYER = _MTP + "layers.0."
 
 
 @wp.kernel(enable_backward=False, module="unique")
@@ -49,15 +51,38 @@ def _repeat_embedding(embedding: wp.array3d[Any], residual: wp.array2d[Any]):
     residual[row, column] = embedding[0, row, column % embedding.shape[2]]
 
 
+@wp.kernel(enable_backward=False, module="unique")
+def _add_mtp_embedding(
+    embedding: wp.array2d[Any], hidden: wp.array2d[Any], residual: wp.array2d[Any]
+):
+    row, column = wp.tid()
+    width = embedding.shape[1]
+    group = row * (residual.shape[1] // width) + column // width
+    channel = column % width
+    residual[row, column] = residual.dtype(
+        wp.float32(hidden[group, channel]) + wp.float32(embedding[row, channel])
+    )
+
+
 class _Qwen4Plan(QwenDecoderPlan):
     """Fixed-row execution over the runner's persistent token state."""
 
     decode_batch = mapped_state = False
 
-    def __init__(self, runner, rows, *, all_logits=False, external_embeddings=False):
+    def __init__(
+        self,
+        runner,
+        rows,
+        *,
+        all_logits=False,
+        external_embeddings=False,
+        mtp=False,
+        output_logits=True,
+    ):
         self.runner = weakref.proxy(runner)
         self.rows, self.device, self.dtype = rows, runner.device, runner.dtype
         self.all_logits = all_logits
+        self.mtp = mtp
         self.flash_prefill = rows >= 256 and not runner.sparse_caches
         self.input_ids = wp.empty((1, rows), dtype=wp.int64, device=self.device)
         self.position_ids = wp.empty_like(self.input_ids)
@@ -82,6 +107,11 @@ class _Qwen4Plan(QwenDecoderPlan):
         self.layers = []
         self._layer_buffer_pool = {"attention": {}, "residual": {}, "experts": {}}
         config = runner.config
+        self.layer_indices = (
+            (len(config["layer_types"]),) if mtp else range(len(config["layer_types"]))
+        )
+        if mtp:
+            self._build_mtp_input()
         selector = None
         self.active_groups = None
         if self.flash_prefill:
@@ -115,8 +145,9 @@ class _Qwen4Plan(QwenDecoderPlan):
             groups=runner.groups, epsilon=runner.epsilon, cublas=runner.cublas
         )
         mixer_options = dict(common, scratch=self._layer_buffer_pool["residual"])
-        for index, kind in enumerate(config["layer_types"]):
-            prefix = f"{_TEXT}layers.{index}."
+        for index in self.layer_indices:
+            prefix = _MTP_LAYER if mtp else f"{_TEXT}layers.{index}."
+            kind = "full_attention" if mtp else config["layer_types"][index]
             layer = {"kind": kind}
             if index in runner.ngram_tables:
                 table = runner.ngram_tables[index]
@@ -193,17 +224,19 @@ class _Qwen4Plan(QwenDecoderPlan):
                 scratch=self._layer_buffer_pool["experts"],
             )
             self.layers.append(layer)
-        self.final_mix = Qwen4GatedResidual(
-            self.residual,
-            runner.weights,
-            _TEXT + "hyper_connection_mixer.",
-            **mixer_options,
-        )
-        self.output_head = LinearPlan(
-            self.final_mix.mixed if all_logits else self.final_mix.mixed[-1:],
-            runner.weights["lm_head.weight"],
-            cublas=runner.cublas,
-        )
+        self.output_head = None
+        if output_logits:
+            self.final_mix = Qwen4GatedResidual(
+                self.residual,
+                runner.weights,
+                (_MTP if mtp else _TEXT) + "hyper_connection_mixer.",
+                **mixer_options,
+            )
+            self.output_head = LinearPlan(
+                self.final_mix.mixed if all_logits else self.final_mix.mixed[-1:],
+                runner.weights["lm_head.weight"],
+                cublas=runner.cublas,
+            )
         if all_logits:
             self.conv_snapshots = {
                 index: wp.empty_like(state)
@@ -212,8 +245,43 @@ class _Qwen4Plan(QwenDecoderPlan):
             self.tail_snapshots = {
                 index: wp.empty_like(tail)
                 for index, (_, tail) in runner.sparse_caches.items()
+                if index in self.layer_indices
             }
         self._capture_ready = False
+
+    def _build_mtp_input(self):
+        hidden = self.runner.hidden_size
+        self.target_hidden = wp.empty_like(self.residual)
+        self.tensors.update(
+            mtp_embedding=self.embedding.reshape((self.rows, hidden)),
+            mtp_hidden=self.target_hidden,
+        )
+        self.shapes.update(
+            mtp_embedding=(self.rows, hidden), mtp_hidden=self.target_hidden.shape
+        )
+        embedding_norm = self._rms(
+            "mtp.embedding_norm", "mtp_embedding", _MTP + "pre_fc_norm_embedding.weight"
+        )
+        hidden_norm = self._rms(
+            "mtp.hidden_norm", "mtp_hidden", _MTP + "pre_fc_norm_hidden.weight"
+        )
+        normalized = self.tensors["mtp.hidden_norm"].reshape((-1, hidden))
+        self.tensors["mtp.hidden_groups"] = normalized
+        self.shapes["mtp.hidden_groups"] = normalized.shape
+        self.mtp_embedding_proj = self._linear(
+            "mtp.projected_embedding",
+            "mtp.embedding_norm",
+            _MTP + "fc_embedding.weight",
+        )
+        self.mtp_hidden_proj = self._linear(
+            "mtp.projected_hidden", "mtp.hidden_groups", _MTP + "fc_hidden.weight"
+        )
+        self.mtp_input_ops = (
+            embedding_norm,
+            hidden_norm,
+            self.mtp_embedding_proj,
+            self.mtp_hidden_proj,
+        )
 
     def execute(self):
         wp.launch(
@@ -233,13 +301,27 @@ class _Qwen4Plan(QwenDecoderPlan):
                 ],
                 device=self.device,
             )
-        wp.launch(
-            _repeat_embedding,
-            self.residual.shape,
-            inputs=[self.embedding, self.residual],
-            device=self.device,
-        )
-        for index, layer in enumerate(self.layers):
+        if self.mtp:
+            for op in self.mtp_input_ops:
+                self._execute_op(op)
+            wp.launch(
+                _add_mtp_embedding,
+                self.residual.shape,
+                inputs=[
+                    self.tensors[self.mtp_embedding_proj.outputs[0]],
+                    self.tensors[self.mtp_hidden_proj.outputs[0]],
+                    self.residual,
+                ],
+                device=self.device,
+            )
+        else:
+            wp.launch(
+                _repeat_embedding,
+                self.residual.shape,
+                inputs=[self.embedding, self.residual],
+                device=self.device,
+            )
+        for index, layer in zip(self.layer_indices, self.layers, strict=True):
             if "ple" in layer:
                 layer["ple"].execute()
             layer["attention_mix"].mix()
@@ -251,8 +333,9 @@ class _Qwen4Plan(QwenDecoderPlan):
             layer["attention_mix"].inject(update, self.residual)
             layer["mlp_mix"].mix()
             layer["mlp_mix"].inject(layer["experts"].execute(), self.residual)
-        self.final_mix.mix()
-        return self.output_head.execute().reshape((-1, 1, self.runner.vocab_size))
+        if self.output_head is not None:
+            self.final_mix.mix()
+            return self.output_head.execute().reshape((-1, 1, self.runner.vocab_size))
 
     def snapshot_prefix(self):
         for index, snapshot in self.conv_snapshots.items():
@@ -286,6 +369,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
 
     centered_norm_scales = True
     gguf_layout = ssm_a_is_decay = False
+    mtp_draft_tokens = 3
 
     def __init__(
         self,
@@ -296,6 +380,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         use_cublas=True,
         rope_scaling=None,
         vision_path=None,
+        use_mtp=False,
     ):
         self.model_path = Path(path)
         self.vision_path = vision_path
@@ -326,6 +411,17 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
             kind not in ("full_attention", "linear_attention") for kind in layer_types
         ):
             raise ValueError("Invalid Qwen4 layer types")
+        self.use_mtp = bool(use_mtp)
+        mtp_config = config.get("mtp", {})
+        if self.use_mtp and (
+            config.get("mtp_num_hidden_layers") != 1
+            or mtp_config.get("layer_types") != ["full_attention"]
+            or mtp_config.get("rope_theta", rope["rope_theta"]) != rope["rope_theta"]
+            or config.get("mtp_use_dedicated_embeddings", False)
+        ):
+            raise ValueError(
+                "Qwen4 MTP requires a compatible embedded prediction layer"
+            )
         quant = document.get("quantization_config")
         self.block_shape = None
         if quant:
@@ -352,10 +448,11 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         self.cublas = try_create_cublas() if use_cublas else None
 
         archive = SafeTensorArchive(self.model_path)
+        prefixes = (_TEXT, _MTP) if self.use_mtp else (_TEXT,)
         names = [
             name
             for name in archive.names
-            if name.startswith(_TEXT)
+            if name.startswith(prefixes)
             and not any(
                 part in name
                 for part in (".ple_embedding.", ".experts.", ".shared_expert.")
@@ -376,8 +473,12 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         max_groups = self.cache_capacity // group_size
         eos = config["eos_token_id"]
         eos = eos[0] if isinstance(eos, list) else eos
-        for index, kind in enumerate(layer_types):
-            prefix = f"{_TEXT}layers.{index}."
+        layer_specs = [
+            (kind, f"{_TEXT}layers.{index}.") for index, kind in enumerate(layer_types)
+        ]
+        if self.use_mtp:
+            layer_specs.append(("full_attention", _MTP_LAYER))
+        for index, (kind, prefix) in enumerate(layer_specs):
             self.weights.update(
                 load_qwen_expert_weights(
                     archive,
@@ -420,7 +521,9 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
                         )
                         for rows in (max_groups, group_size)
                     )
-            if index + 1 in config.get("ple_layer_ids", ()):
+            if index < len(layer_types) and index + 1 in config.get(
+                "ple_layer_ids", ()
+            ):
                 self.ngram_tables[index] = QwenNGramEmbedding(
                     archive,
                     prefix + "ple.ple_embedding.",
@@ -446,6 +549,17 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         )
         self._decode_plan = _Qwen4Plan(self, 1)
         self._chunk_plan = _Qwen4Plan(self, self.prefill_chunk_size)
+        if self.use_mtp:
+            self._mtp_index = len(layer_types)
+            self._mtp_decode_plan = _Qwen4Plan(self, 1, mtp=True)
+            self._mtp_sync_plans = {}
+            self._verification_plans = {}
+            self._mtp_carry = wp.empty_like(self._mtp_decode_plan.target_hidden)
+            self._mtp_tail = (
+                wp.empty_like(self.sparse_caches[self._mtp_index][1])
+                if self._mtp_index in self.sparse_caches
+                else None
+            )
         self._initialize_sampling()
         reserve = max(4 << 30, self._lazy_plan_allocation_bound())
         for table in self.ngram_tables.values():
@@ -459,11 +573,15 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
     def reset(self):
         super().reset()
         self._recent_tokens = ()
+        self._mtp_active = self.use_mtp
+        if self.use_mtp:
+            self._mtp_carry.zero_()
 
-    def _run(self, plan, graph_key=None):
+    def _run(self, plan, graph_key=None, *, start=None):
         if self.sparse_caches:
             group_size = self.config["indexer_compress_ratio"]
-            groups = (self.sequence_length + plan.rows) // group_size
+            end = (self.sequence_length if start is None else start) + plan.rows
+            groups = end // group_size
             budget = self.config["indexer_budget"] // group_size
             plan.active_groups = (
                 0
@@ -485,6 +603,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
                 wp.copy(output, cast_weight(features, output.dtype))
 
     def _run_multimodal_chunk(self, plan, token_ids):
+        self._mtp_active = False
         self._stage_ngram(plan, token_ids)
         logits = self._run(plan)
         self._remember(token_ids)
@@ -513,12 +632,90 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
             plan.restore_prefix(len(token_ids))
         self._remember(token_ids)
 
+    def _mtp_sync_plan(self, rows):
+        plan = self._mtp_sync_plans.get(rows)
+        if plan is None:
+            self._require_lazy_plan_headroom(rows)
+            plan = self._mtp_sync_plans[rows] = _Qwen4Plan(
+                self, rows, mtp=True, output_logits=False
+            )
+            self._record_plan_storage(plan)
+        return plan
+
+    def _stage_mtp(self, plan, tokens, start):
+        self._stage_positions(plan, tokens, start)
+        return self._run(plan, start=start)
+
+    def _sync_mtp(self, tokens, hidden):
+        rows = len(tokens)
+        plan = self._mtp_sync_plan(rows)
+        wp.copy(plan.target_hidden[:1], self._mtp_carry)
+        if rows > 1:
+            wp.copy(plan.target_hidden[1:], hidden[:-1])
+        self._stage_mtp(plan, tokens, self.sequence_length - rows)
+        wp.copy(self._mtp_carry, hidden[-1:])
+
+    def decode_speculative(self, token_id, draft_tokens=None, *, sample=None):
+        """Propose tokens with the embedded predictor and verify them in one pass."""
+        if not self._mtp_active or not self.sequence_length:
+            raise RuntimeError(
+                "Qwen4 speculative decoding requires MTP and a text prompt"
+            )
+        if draft_tokens is None:
+            draft_tokens = self.mtp_draft_tokens
+        if not 1 <= draft_tokens <= 4:
+            raise ValueError("Qwen4 supports one to four draft tokens")
+        if not 0 <= token_id < self.vocab_size:
+            raise ValueError("Qwen4 token is outside the vocabulary")
+        base = self.sequence_length
+        rows = draft_tokens + 1
+        if base + rows > self.cache_capacity:
+            raise ValueError("Qwen4 KV cache does not have room for verification")
+
+        verifier = self._verification_plans.get(rows)
+        if verifier is None:
+            self._require_lazy_plan_headroom(rows)
+            verifier = self._verification_plans[rows] = _Qwen4Plan(
+                self, rows, all_logits=True
+            )
+            self._record_plan_storage(verifier)
+
+        plan = self._mtp_decode_plan
+        tail = (
+            self.sparse_caches[self._mtp_index][1]
+            if self._mtp_tail is not None
+            else None
+        )
+        inputs = [int(token_id)]
+        wp.copy(plan.target_hidden, self._mtp_carry)
+        for step in range(draft_tokens):
+            logits = self._stage_mtp(plan, [inputs[-1]], base + step)
+            inputs.append(self.sample_greedy(logits))
+            if step + 1 < draft_tokens:
+                wp.copy(plan.target_hidden, plan.residual)
+                if step == 0 and tail is not None:
+                    wp.copy(self._mtp_tail, tail)
+        if tail is not None and draft_tokens > 1:
+            wp.copy(tail, self._mtp_tail)
+        logits = self._verify_rows(verifier, inputs)
+        accepted, correction = self._verify_drafts(logits, inputs[1:], sample)
+        valid = accepted + 1
+        self._commit_verified_rows(verifier, inputs[:valid])
+        if accepted:
+            plan = self._mtp_sync_plan(accepted)
+            wp.copy(plan.target_hidden, verifier.residual[:accepted])
+            self._stage_mtp(plan, inputs[1:valid], base + 1)
+        wp.copy(self._mtp_carry, verifier.residual[accepted:valid])
+        return [*inputs[1:valid], correction], accepted
+
     def _stage_one(self, token_id, embeddings=None, positions=(), token_offset=0):
         if not 0 <= token_id < self.vocab_size:
             raise ValueError("Qwen4 token is outside the vocabulary")
         self._stage_ngram(self._decode_plan, (token_id,))
         logits = super()._stage_one(token_id, embeddings, positions, token_offset)
         self._remember((token_id,))
+        if self._mtp_active:
+            self._sync_mtp((token_id,), self._decode_plan.residual)
         return logits
 
     def _stage_many(self, token_ids, embeddings=None, positions=(), token_offset=0):
@@ -526,6 +723,8 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         self._stage_ngram(plan, token_ids)
         logits = self._stage_rows(plan, token_ids, embeddings, positions, token_offset)
         self._remember(token_ids)
+        if self._mtp_active:
+            self._sync_mtp(token_ids, plan.residual)
         return logits
 
     def _append(self, token_ids, embeddings=None, positions=()):

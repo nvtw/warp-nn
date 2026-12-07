@@ -200,6 +200,8 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
         "eos_token_id": 0,
         "rms_norm_eps": 1e-6,
         "max_position_embeddings": 32,
+        "mtp_num_hidden_layers": 1,
+        "mtp": {"layer_types": ["full_attention"]},
         "rope_parameters": {
             "rope_type": "default",
             "rope_theta": 10000.0,
@@ -305,6 +307,24 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
     }.items():
         data = np.asarray(values, dtype=np.int64)
         tensors[ple + "ple_embedding." + name] = ("I64", data.shape, data.tobytes())
+    full_layer = text + "layers.1."
+    tensors.update(
+        {
+            "mtp.layers.0." + name.removeprefix(full_layer): payload
+            for name, payload in tensors.items()
+            if name.startswith(full_layer)
+        }
+    )
+    add("mtp.hyper_connection_mixer.", mixer)
+    add(
+        "mtp.",
+        {
+            "fc_embedding.weight": (hidden, hidden),
+            "fc_hidden.weight": (hidden, hidden),
+            "pre_fc_norm_embedding.weight": (hidden,),
+            "pre_fc_norm_hidden.weight": (channels,),
+        },
+    )
     write_safetensors(tmp_path / "model.safetensors", tensors)
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps(
@@ -357,6 +377,19 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
         verified[:2], np.concatenate(sequential[:2]), atol=2e-3, rtol=5e-2
     )
     np.testing.assert_allclose(after_rollback, sequential[2:], atol=2e-3, rtol=5e-2)
+
+    mtp = create_text_runner(
+        tmp_path, cache_capacity=16, prefill_chunk_size=8, use_mtp=True
+    )
+    mtp.prefill(prefix)
+    verified_tokens, accepted = mtp.decode_speculative(7, sample=lambda *_: vocab - 1)
+    assert verified_tokens[-1] == vocab - 1
+    assert mtp.sequence_length == len(prefix) + accepted + 1
+    speculative = mtp.decode(verified_tokens[-1]).numpy()
+    runner.prefill(prefix)
+    for token in [7, *verified_tokens]:
+        logits = runner.decode(token)
+    np.testing.assert_allclose(speculative, logits.numpy(), atol=2e-3, rtol=5e-2)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

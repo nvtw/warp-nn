@@ -204,11 +204,15 @@ class ChatCompletions:
         max_batch_size: int = 1,
         batch_wait_ms: float = 2.0,
         use_dflash: bool = False,
+        use_mtp: bool = False,
         multimodal_processor=None,
     ):
         if use_dflash and max_batch_size != 1:
             raise ValueError("DFlash currently requires max_batch_size=1")
+        if use_mtp and (use_dflash or max_batch_size != 1):
+            raise ValueError("MTP requires max_batch_size=1 and cannot use DFlash")
         self.use_dflash = use_dflash
+        self.use_mtp = use_mtp
         self.multimodal_processor = multimodal_processor
         self.model = model
         self.runner = runner
@@ -509,6 +513,7 @@ class ChatCompletions:
                 top_p=top_p,
                 presence_penalty=presence_penalty,
                 use_dflash=self.use_dflash,
+                use_mtp=self.use_mtp and not has_images,
                 rng=np.random.default_rng(seed),
             )
             for token_id in generation:

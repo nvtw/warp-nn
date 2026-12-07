@@ -427,7 +427,9 @@ class TokenGeneration:
             )
             if self.use_dflash and remaining >= self.runner.dflash.block_size:
                 self.pending.extend(self.runner.decode_dflash(token, sample=sample)[0])
-            elif self.use_mtp and remaining >= 3:
+            elif self.use_mtp and remaining > getattr(
+                self.runner, "mtp_draft_tokens", 2
+            ):
                 self.pending.extend(
                     self.runner.decode_speculative(token, sample=sample)[0]
                 )

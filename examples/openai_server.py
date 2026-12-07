@@ -197,6 +197,9 @@ def main(argv=None, *, qwen_dflash=False):
         default=default_draft,
         help="DFlash assistant checkpoint directory",
     )
+    parser.add_argument(
+        "--mtp", action="store_true", help="Use the checkpoint's embedded predictor"
+    )
     args = parser.parse_args(argv)
     if args.model_dir is None or not args.model_dir.is_dir():
         parser.error("provide an existing model directory")
@@ -208,6 +211,8 @@ def main(argv=None, *, qwen_dflash=False):
         parser.error(
             "DFlash currently requires --max-batch-size 1; requests are serialized"
         )
+    if args.mtp and (args.dflash_path is not None or args.max_batch_size != 1):
+        parser.error("--mtp requires --max-batch-size 1 and cannot use --dflash-path")
     if qwen_dflash and not args.api_key:
         args.api_key = secrets.token_urlsafe(24)
     print(
@@ -232,6 +237,7 @@ def main(argv=None, *, qwen_dflash=False):
         use_cublas=not args.no_cublas,
         **({"rope_scaling": rope_scaling} if rope_scaling else {}),
         **({"dflash_path": args.dflash_path} if args.dflash_path else {}),
+        **({"use_mtp": True} if args.mtp else {}),
     )
     model_id = args.model_id or args.model_dir.name
     thinking = (
@@ -268,6 +274,7 @@ def main(argv=None, *, qwen_dflash=False):
         max_batch_size=args.max_batch_size,
         batch_wait_ms=args.batch_wait_ms,
         use_dflash=args.dflash_path is not None,
+        use_mtp=args.mtp,
         multimodal_processor=(
             QwenMultimodalProcessor(tokenizer)
             if isinstance(runner, Qwen4Runner)
@@ -282,7 +289,7 @@ def main(argv=None, *, qwen_dflash=False):
     )
     _print_connection_info(server, model_id, args.host, args.api_key)
     print(
-        f"  Acceleration: {'DFlash' if args.dflash_path else 'ordinary decoding'}; thinking={thinking}",
+        f"  Acceleration: {'DFlash' if args.dflash_path else 'MTP' if args.mtp else 'ordinary decoding'}; thinking={thinking}",
         flush=True,
     )
     print(

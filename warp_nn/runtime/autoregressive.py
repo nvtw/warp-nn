@@ -305,17 +305,22 @@ class AutoregressiveRunner:
         positions=(),
         token_offset=0,
     ) -> wp.array:
+        end = self._stage_positions(plan, token_ids, self.sequence_length)
+        self._stage_embedding_overrides(plan, embeddings, positions, token_offset)
+        logits = self._run(plan)
+        self.sequence_length = end
+        return logits
+
+    def _stage_positions(self, plan, token_ids, start):
         rows = plan.rows
-        end = self.sequence_length + rows
+        end = start + rows
         plan.input_ids.assign(np.asarray(token_ids, dtype=np.int64)[None, :])
-        plan.position_ids.assign(
-            np.arange(self.sequence_length, end, dtype=np.int64)[None, :]
-        )
+        plan.position_ids.assign(np.arange(start, end, dtype=np.int64)[None, :])
         if hasattr(plan, "rope_position_ids"):
             plan.rope_position_ids.assign(
                 np.broadcast_to(
                     np.arange(
-                        self.sequence_length + self.rope_delta,
+                        start + self.rope_delta,
                         end + self.rope_delta,
                         dtype=np.int64,
                     ),
@@ -328,10 +333,7 @@ class AutoregressiveRunner:
             inputs=[self.sequence_end, end - 1],
             device=self.device,
         )
-        self._stage_embedding_overrides(plan, embeddings, positions, token_offset)
-        logits = self._run(plan)
-        self.sequence_length = end
-        return logits
+        return end
 
     def _append(
         self, token_ids: Sequence[int], embeddings=None, positions=()

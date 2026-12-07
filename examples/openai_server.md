@@ -60,6 +60,9 @@ reuse cached prompts across turns.
 For local image chat, run `examples/qwen_chat.py` with the same checkpoint and
 `--multimodal`. Use `/image PATH QUESTION` to ask about an image.
 
+Add `--mtp` to use the checkpoint's embedded predictor for text requests. Image
+requests use ordinary decoding.
+
 ## Browser chat
 
 Open the printed browser URL on this PC or another PC on the same network. Paste
