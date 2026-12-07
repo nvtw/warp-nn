@@ -16,13 +16,10 @@ from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import (
     _VocabularyTopK,
     _add_arrays_kernel,
-    _concatenate_attention_streams_kernel,
     _gather_rows_kernel,
     _get_gather_q2_k_rows_kernel,
     _get_gather_q8_0_rows_kernel,
     _get_mrope_embedding_kernel,
-    _shift_append_heads_kernel,
-    _shift_valid_kernel,
 )
 from warp_nn.runtime.operators import (
     AttentionHeadsPlan,
@@ -40,6 +37,54 @@ from warp_nn.runtime.quantization import (
     dequantize_nvfp4_weight,
     dequantize_q8_0_weight,
 )
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _append_draft_context(
+    key: wp.array4d[wp.bfloat16],
+    value: wp.array4d[wp.bfloat16],
+    key_cache: wp.array4d[wp.bfloat16],
+    value_cache: wp.array4d[wp.bfloat16],
+    positions: wp.array2d[wp.int64],
+):
+    """Write accepted context into the draft's circular K/V cache."""
+    batch, head, row, column = wp.tid()
+    capacity = key_cache.shape[2]
+    if row >= key.shape[2] - capacity:
+        slot = wp.int32(positions[0, row] % wp.int64(capacity))
+        key_cache[batch, head, slot, column] = key[batch, head, row, column]
+        value_cache[batch, head, slot, column] = value[batch, head, row, column]
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _gather_draft_context(
+    key_cache: wp.array4d[wp.bfloat16],
+    value_cache: wp.array4d[wp.bfloat16],
+    key: wp.array4d[wp.bfloat16],
+    value: wp.array4d[wp.bfloat16],
+    positions: wp.array2d[wp.int64],
+):
+    """Place context in chronological order before the proposal tail."""
+    batch, head, row, column = wp.tid()
+    capacity = key_cache.shape[2]
+    absolute = positions[0, 0] - wp.int64(capacity) + wp.int64(row)
+    if absolute >= wp.int64(0):
+        slot = wp.int32(absolute % wp.int64(capacity))
+        key[batch, head, row, column] = key_cache[batch, head, slot, column]
+        value[batch, head, row, column] = value_cache[batch, head, slot, column]
+    else:
+        key[batch, head, row, column] = wp.bfloat16(0.0)
+        value[batch, head, row, column] = wp.bfloat16(0.0)
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _mask_draft_context(
+    valid: wp.array2d[wp.bool],
+    positions: wp.array2d[wp.int64],
+    capacity: int,
+):
+    batch, row = wp.tid()
+    valid[batch, row] = positions[0, 0] + wp.int64(row) >= wp.int64(capacity)
 
 
 @wp.kernel(enable_backward=False, module="unique")
@@ -230,40 +275,18 @@ class _ContextPlan(_Plan):
                 ],
                 device=self.device,
             )
-            for appended, cache, scratch in (
-                (
+            wp.launch(
+                _append_draft_context,
+                dim=layer["k_rotated"].shape,
+                inputs=[
                     layer["k_rotated"],
-                    self.draft.key_caches[index],
-                    self.draft.key_scratch[index],
-                ),
-                (
                     layer["v_heads"].output,
+                    self.draft.key_caches[index],
                     self.draft.value_caches[index],
-                    self.draft.value_scratch[index],
-                ),
-            ):
-                wp.launch(
-                    _shift_append_heads_kernel,
-                    dim=scratch.shape,
-                    inputs=[cache, appended, scratch],
-                    device=self.device,
-                )
-                wp.copy(cache, scratch)
-        wp.launch(
-            _shift_valid_kernel,
-            dim=self.draft.cache_valid_scratch.shape,
-            inputs=[
-                self.draft.key_valid,
-                self.draft.cache_valid_scratch,
-                self.rows,
-            ],
-            device=self.device,
-        )
-        wp.copy(
-            self.draft.key_valid.flatten(),
-            self.draft.cache_valid_scratch.flatten(),
-            count=self.draft.cache_capacity,
-        )
+                    self.position_ids,
+                ],
+                device=self.device,
+            )
         return self.input
 
 
@@ -336,11 +359,20 @@ class _ProposalPlan(_Plan):
             ),
             self.draft.kv_heads,
         )
+        proposal_start = self.draft.cache_capacity
+        key = wp.empty(
+            (1, self.draft.kv_heads, proposal_start + self.rows, self.draft.head_size),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        value = wp.empty_like(key)
+        layer["cache_inputs"] = (key, value)
         layer["v_heads"] = AttentionHeadsPlan(
             self.tensors[f"layer.{index}.v"].reshape(
                 (1, self.rows, self.draft.kv_heads * self.draft.head_size)
             ),
             self.draft.kv_heads,
+            output=value[:, :, proposal_start:, :],
         )
         self.register(f"layer.{index}.q_heads", layer["q_heads"].output)
         self.register(f"layer.{index}.k_heads", layer["k_heads"].output)
@@ -355,18 +387,11 @@ class _ProposalPlan(_Plan):
             prefix + "self_attn.k_norm.weight",
         )
         layer["q_rotated"] = wp.empty_like(self.tensors[f"layer.{index}.q_norm"])
-        layer["k_rotated"] = wp.empty_like(self.tensors[f"layer.{index}.k_norm"])
-        key_length = self.draft.cache_capacity + self.rows
-        layer["key"] = wp.empty(
-            (1, self.draft.kv_heads, key_length, self.draft.head_size),
-            dtype=self.dtype,
-            device=self.device,
-        )
-        layer["value"] = wp.empty_like(layer["key"])
+        layer["k_rotated"] = key[:, :, proposal_start:, :]
         layer["attention"] = BidirectionalGQAPlan(
             layer["q_rotated"],
-            layer["key"],
-            layer["value"],
+            key,
+            value,
             key_valid=self.draft.key_valid,
             window=self.draft.cache_capacity,
         )
@@ -447,6 +472,12 @@ class _ProposalPlan(_Plan):
     def execute(self):
         self._gather_embeddings()
         rotary = _get_mrope_embedding_kernel(self.dtype)
+        wp.launch(
+            _mask_draft_context,
+            dim=self.draft.key_valid.shape,
+            inputs=[self.draft.key_valid, self.position_ids, self.draft.cache_capacity],
+            device=self.device,
+        )
         for layer in self.layers:
             index, prefix = layer["index"], layer["prefix"]
             self.execute_op(f"layer.{index}.attention_norm")
@@ -488,20 +519,18 @@ class _ProposalPlan(_Plan):
                     ],
                     device=self.device,
                 )
-            for first, second, output in (
-                (self.draft.key_caches[index], layer["k_rotated"], layer["key"]),
-                (
+            key_cache = self.draft.key_caches[index]
+            wp.launch(
+                _gather_draft_context,
+                dim=key_cache.shape,
+                inputs=[
+                    key_cache,
                     self.draft.value_caches[index],
-                    layer["v_heads"].output,
-                    layer["value"],
-                ),
-            ):
-                wp.launch(
-                    _concatenate_attention_streams_kernel,
-                    dim=output.shape,
-                    inputs=[first, second, output],
-                    device=self.device,
-                )
+                    *layer["cache_inputs"],
+                    self.position_ids,
+                ],
+                device=self.device,
+            )
             layer["attention"].execute()
             layer["merge"].execute()
             self.execute_op(f"layer.{index}.attention_output")
@@ -690,17 +719,14 @@ class DFlash2Draft:
         )
         cache_shape = (1, self.kv_heads, self.cache_capacity, self.head_size)
         self.key_caches = [
-            wp.zeros(cache_shape, dtype=wp.bfloat16, device=self.device)
+            wp.empty(cache_shape, dtype=wp.bfloat16, device=self.device)
             for _ in range(self.num_layers)
         ]
-        self.value_caches = [wp.zeros_like(cache) for cache in self.key_caches]
-        self.key_scratch = [wp.empty_like(cache) for cache in self.key_caches]
-        self.value_scratch = [wp.empty_like(cache) for cache in self.key_caches]
-        valid = np.zeros((1, self.cache_capacity + self.block_size), dtype=np.bool_)
-        valid[:, self.cache_capacity :] = True
-        self.key_valid = wp.array(valid, device=self.device)
-        self.cache_valid_scratch = wp.empty(
-            (1, self.cache_capacity), dtype=wp.bool, device=self.device
+        self.value_caches = [wp.empty_like(cache) for cache in self.key_caches]
+        self.key_valid = wp.empty(
+            (1, self.cache_capacity + self.block_size),
+            dtype=wp.bool,
+            device=self.device,
         )
         cosine, sine = rotary_cache_values(
             target.cache_capacity + self.block_size,
@@ -715,11 +741,7 @@ class DFlash2Draft:
         self.sequence_length = 0
 
     def reset(self):
-        for cache in (*self.key_caches, *self.value_caches):
-            cache.zero_()
-        valid = np.zeros((1, self.cache_capacity + self.block_size), dtype=np.bool_)
-        valid[:, self.cache_capacity :] = True
-        self.key_valid.assign(valid)
+        # Gathering masks old slots until the new prompt overwrites them.
         self.sequence_length = 0
 
     def append_context(self, hidden, start: int):

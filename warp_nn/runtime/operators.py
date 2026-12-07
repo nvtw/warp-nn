@@ -4179,15 +4179,20 @@ class SinusoidalEmbeddingPlan:
 class AttentionHeadsPlan:
     """Convert packed [B,S,H*D] activations into [B,H,S,D]."""
 
-    def __init__(self, x, heads):
+    def __init__(self, x, heads, *, output=None):
         if x.ndim != 3 or heads <= 0 or x.shape[2] % heads:
             raise ValueError("packed attention head geometry is incompatible")
         self.input = x
-        self.output = wp.empty(
-            (x.shape[0], int(heads), x.shape[1], x.shape[2] // int(heads)),
-            dtype=x.dtype,
-            device=x.device,
-        )
+        shape = (x.shape[0], int(heads), x.shape[1], x.shape[2] // int(heads))
+        if output is None:
+            output = wp.empty(shape, dtype=x.dtype, device=x.device)
+        elif (
+            output.shape != shape
+            or output.dtype != x.dtype
+            or output.device != x.device
+        ):
+            raise ValueError("attention head output must match the input geometry")
+        self.output = output
 
     def execute(self):
         wp.launch(

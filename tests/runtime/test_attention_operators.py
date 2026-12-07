@@ -6,7 +6,26 @@ import pytest
 import warp as wp
 
 from tests.utilities import is_device_available
-from warp_nn.runtime.operators import BidirectionalGQAPlan, FixedKVAttentionPlan
+from warp_nn.runtime.operators import (
+    AttentionHeadsPlan,
+    BidirectionalGQAPlan,
+    FixedKVAttentionPlan,
+)
+
+
+@pytest.mark.skipif(not is_device_available("cuda:0"), reason="requires CUDA")
+def test_attention_heads_writes_proposals_into_strided_cache_tail():
+    packed = np.arange(24, dtype=np.float32).reshape(1, 3, 8)
+    activations = wp.array(packed, dtype=wp.bfloat16, device="cuda:0")
+    cache = wp.full((1, 2, 7, 4), -1, dtype=activations.dtype, device="cuda:0")
+    tail = cache[:, :, 4:, :]
+    plan = AttentionHeadsPlan(activations, 2, output=tail)
+    assert plan.execute() is tail
+    result = cache.numpy()
+    np.testing.assert_array_equal(result[:, :, :4], -1)
+    np.testing.assert_array_equal(
+        result[:, :, 4:], packed.reshape(1, 3, 2, 4).transpose(0, 2, 1, 3)
+    )
 
 
 def _reference(query, key, value, query_valid, key_valid, window=None):

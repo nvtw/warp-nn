@@ -22,6 +22,11 @@ from warp_nn.runtime.autoregressive import AutoregressiveRunner, PromptCancelled
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
 from warp_nn.runtime.operators import _allocate_partitioned_gqa, _launch_partitioned_gqa
+from warp_nn.runtime.qwen.dflash import (
+    _append_draft_context,
+    _gather_draft_context,
+    _mask_draft_context,
+)
 from warp_nn.runtime.qwen.experts import (
     QwenMoEPlan,
     _get_expert_projection,
@@ -53,6 +58,62 @@ def test_prompt_prefill_cancellation_stops_at_the_next_chunk():
         runner.prefill([1, 2, 3, 4])
     assert chunks == [[1, 2]]
     runner._check_prefill_cancelled()
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_dflash_context_ring_wraps_and_discards_previous_prompt():
+    device, dtype, capacity = "cuda:0", wp.bfloat16, 5
+    cache = [
+        wp.empty((1, 2, capacity, 4), dtype=dtype, device=device) for _ in range(2)
+    ]
+    buffers = [
+        wp.full((1, 2, capacity + 2, 4), -1, dtype=dtype, device=device)
+        for _ in range(2)
+    ]
+    valid = wp.empty((1, capacity + 2), dtype=wp.bool, device=device)
+    for lengths in ((2, 8, 3), (1,)):
+        start = 0
+        context = np.empty((1, 2, 0, 4), dtype=np.float32)
+        for rows in lengths:
+            data = np.arange(8 * rows, dtype=np.float32).reshape(1, 2, rows, 4) + start
+            activations = [
+                wp.array(data + shift, dtype=dtype, device=device) for shift in (0, 70)
+            ]
+            positions = wp.array(
+                [list(range(start, start + rows))], dtype=wp.int64, device=device
+            )
+            wp.launch(
+                _append_draft_context,
+                data.shape,
+                inputs=[*activations, *cache, positions],
+                device=device,
+            )
+            start += rows
+            positions = wp.array([[start]], dtype=wp.int64, device=device)
+            wp.launch(
+                _gather_draft_context,
+                cache[0].shape,
+                inputs=[*cache, *buffers, positions],
+                device=device,
+            )
+            wp.launch(
+                _mask_draft_context,
+                valid.shape,
+                inputs=[valid, positions, capacity],
+                device=device,
+            )
+            context = np.concatenate((context, data), axis=2)[:, :, -capacity:]
+            padding = capacity - context.shape[2]
+            for output, shift in zip(buffers, (0, 70), strict=True):
+                result = output.numpy()
+                np.testing.assert_array_equal(result[:, :, :padding], 0)
+                np.testing.assert_array_equal(
+                    result[:, :, padding:capacity], context + shift
+                )
+                np.testing.assert_array_equal(result[:, :, capacity:], -1)
+            np.testing.assert_array_equal(
+                valid.numpy()[0], np.arange(capacity + 2) >= padding
+            )
 
 
 def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
