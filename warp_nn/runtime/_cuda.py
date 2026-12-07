@@ -415,7 +415,19 @@ _BIDIRECTIONAL_ATTENTION_D128 = r"""
     unsigned short* warp_q = q_shared + warp * WARP_ROWS * Q_LD;
     unsigned short* warp_p = p_shared + warp * WARP_ROWS * P_LD;
 
-    for (int key_start = 0; key_start < key_length; key_start += KEY_ROWS) {
+    // A ballot covers two key tiles. All warps read the same mask, so they
+    // enter the shared-memory loop at the same first nonempty tile.
+    int key_start = 0;
+    for (; key_start < key_length; key_start += 32) {
+        const int key_row = key_start + lane;
+        const unsigned visible = __ballot_sync(
+            0xffffffffu, key_row < key_length && key_valid.data[batch * key_length + key_row]);
+        if (visible) {
+            key_start += ((__ffs(visible) - 1) / KEY_ROWS) * KEY_ROWS;
+            break;
+        }
+    }
+    for (; key_start < key_length; key_start += KEY_ROWS) {
         for (int copy = threadIdx.x; copy < KEY_ROWS * (HEAD_SIZE / 8); copy += 256) {
             const int key_row = copy / (HEAD_SIZE / 8);
             const int segment = copy % (HEAD_SIZE / 8);

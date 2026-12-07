@@ -168,6 +168,13 @@ def test_native_attention_batch_gqa_sliding_tail_and_cuda_graph(
     expected = _reference(query, key, value, query_valid, key_valid, 17)
     np.testing.assert_allclose(plan.output.numpy(), expected, rtol=0.025, atol=0.012)
 
+    key_valid[0, :17] = False
+    key_valid[1, :] = False
+    plan.key_valid.assign(key_valid)
+    wp.capture_launch(graph)
+    expected = _reference(query, key, value, query_valid, key_valid, 17)
+    np.testing.assert_allclose(plan.output.numpy(), expected, rtol=0.025, atol=0.012)
+
 
 def test_attention_rejects_incompatible_geometry():
     query = wp.zeros((1, 3, 4, 8), dtype=wp.float32, device="cpu")
