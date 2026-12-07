@@ -23,6 +23,7 @@ from warp_nn.runtime.kernels import (
     _get_matmul_int8_q8_kernel,
     _get_linear_attention_kernel,
     _get_lp_normalization_kernel,
+    _launch_causal_conv_rows,
     _prepare_gated_delta_kernel,
     _relu2_kernel,
     _reorder_heads_kernel,
@@ -1292,7 +1293,8 @@ def test_mixed_state_linear_attention_bfloat16(tiled_value_heads, scalar_gated_d
     )
 
 
-def test_gated_delta_preparation_and_row_causal_conv():
+@pytest.mark.parametrize("dilation", [1, 2])
+def test_gated_delta_preparation_and_row_causal_conv(dilation):
     rows, channels, heads, kernel_size = 2, 3, 2, 3
     x_np = np.arange(rows * channels, dtype=np.float32).reshape(rows, channels) / 5.0
     weight_np = (
@@ -1301,7 +1303,8 @@ def test_gated_delta_preparation_and_row_causal_conv():
         )
         / 10.0
     )
-    state_np = np.full((channels, kernel_size - 1), 0.25, dtype=np.float32)
+    state_width = dilation * (kernel_size - 1)
+    state_np = np.full((channels, state_width), 0.25, dtype=np.float32)
     x = wp.array(x_np, device="cpu")
     weight = wp.array(weight_np, device="cpu")
     state = wp.array(state_np, device="cpu")
@@ -1318,12 +1321,17 @@ def test_gated_delta_preparation_and_row_causal_conv():
     wp.launch(
         _causal_conv_rows_kernel,
         dim=(rows, channels),
-        inputs=[x, weight, bias, state, output, True, 1],
+        inputs=[x, weight, bias, state, output, True, dilation],
         device="cpu",
     )
     wp.launch(
         _update_conv_rows_state_kernel, dim=channels, inputs=[x, state], device="cpu"
     )
+    fused_state = wp.array(state_np, device="cpu")
+    fused_output = wp.empty_like(x)
+    _launch_causal_conv_rows(x, weight, bias, fused_state, fused_output, True, dilation)
+    np.testing.assert_array_equal(fused_output.numpy(), output.numpy())
+    np.testing.assert_array_equal(fused_state.numpy(), state.numpy())
     wp.launch(
         _prepare_gated_delta_kernel,
         dim=(rows, heads),
@@ -1336,12 +1344,13 @@ def test_gated_delta_preparation_and_row_causal_conv():
     for row in range(rows):
         for channel in range(channels):
             total = (
-                padded[row : row + kernel_size, channel] @ weight_np[channel, 0]
+                padded[row : row + state_width + 1 : dilation, channel]
+                @ weight_np[channel, 0]
                 + bias_np[channel]
             )
             expected_conv[row, channel] = total / (1.0 + np.exp(-total))
     np.testing.assert_allclose(output.numpy(), expected_conv, atol=1.0e-6)
-    np.testing.assert_array_equal(state.numpy(), padded[-(kernel_size - 1) :].T)
+    np.testing.assert_array_equal(state.numpy(), padded[-state_width:].T)
     a_np, b_np = a.numpy(), b.numpy()
     expected_beta = 1.0 / (1.0 + np.exp(-b_np))
     expected_decay = np.exp(

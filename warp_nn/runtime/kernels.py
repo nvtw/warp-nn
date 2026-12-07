@@ -2109,6 +2109,29 @@ def _causal_conv_state_inplace_kernel(x: wp.array3d[Any], state: wp.array3d[Any]
             ]
 
 
+@wp.func
+def _convolve_channel_row(
+    x: wp.array2d[Any],
+    weight: wp.array3d[Any],
+    bias: wp.array1d[Any],
+    state: wp.array2d[Any],
+    token: int,
+    channel: int,
+    has_bias: bool,
+    dilation: int,
+):
+    total = wp.float32(bias[channel]) if has_bias else wp.float32(0.0)
+    for kernel_index in range(weight.shape[2]):
+        source_token = token + kernel_index * dilation - state.shape[1]
+        value = (
+            wp.float32(state[channel, source_token + state.shape[1]])
+            if source_token < 0
+            else wp.float32(x[source_token, channel])
+        )
+        total += value * wp.float32(weight[channel, 0, kernel_index])
+    return x.dtype(total / (wp.float32(1.0) + wp.exp(-total)))
+
+
 @wp.kernel(enable_backward=False, module="unique")
 def _causal_conv_rows_kernel(
     x: wp.array2d[Any],
@@ -2121,28 +2144,60 @@ def _causal_conv_rows_kernel(
 ):
     """Apply optionally biased SiLU causal convolution to row-major tokens."""
     token, channel = wp.tid()
-    total = wp.float32(bias[channel]) if has_bias else wp.float32(0.0)
-    for kernel_index in range(weight.shape[2]):
-        source_token = token + kernel_index * dilation - state.shape[1]
-        value = (
-            wp.float32(state[channel, source_token + state.shape[1]])
-            if source_token < 0
-            else wp.float32(x[source_token, channel])
-        )
-        total += value * wp.float32(weight[channel, 0, kernel_index])
-    output[token, channel] = x.dtype(total / (wp.float32(1.0) + wp.exp(-total)))
+    output[token, channel] = _convolve_channel_row(
+        x, weight, bias, state, token, channel, has_bias, dilation
+    )
 
 
-@wp.kernel(enable_backward=False, module="unique")
-def _update_conv_rows_state_kernel(x: wp.array2d[Any], state: wp.array2d[Any]):
-    """Advance a row-major causal-convolution state in place."""
-    channel = wp.tid()
+@wp.func
+def _advance_conv_channel(x: wp.array2d[Any], state: wp.array2d[Any], channel: int):
     for state_index in range(state.shape[1]):
         source = x.shape[0] + state_index
         if source < state.shape[1]:
             state[channel, state_index] = state[channel, source]
         else:
             state[channel, state_index] = x[source - state.shape[1], channel]
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _update_conv_rows_state_kernel(x: wp.array2d[Any], state: wp.array2d[Any]):
+    """Advance a row-major causal-convolution state in place."""
+    _advance_conv_channel(x, state, wp.tid())
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _convolve_short_rows_and_advance(
+    x: wp.array2d[Any],
+    weight: wp.array3d[Any],
+    bias: wp.array1d[Any],
+    state: wp.array2d[Any],
+    output: wp.array2d[Any],
+    has_bias: bool,
+    dilation: int,
+):
+    channel = wp.tid()
+    for token in range(x.shape[0]):
+        output[token, channel] = _convolve_channel_row(
+            x, weight, bias, state, token, channel, has_bias, dilation
+        )
+    _advance_conv_channel(x, state, channel)
+
+
+def _launch_causal_conv_rows(x, weight, bias, state, output, has_bias, dilation):
+    inputs = [x, weight, bias, state, output, has_bias, dilation]
+    if x.shape[0] <= 2:
+        wp.launch(
+            _convolve_short_rows_and_advance,
+            x.shape[1],
+            inputs=inputs,
+            block_dim=32,
+            device=x.device,
+        )
+        return
+    wp.launch(_causal_conv_rows_kernel, x.shape, inputs=inputs, device=x.device)
+    wp.launch(
+        _update_conv_rows_state_kernel, x.shape[1], inputs=[x, state], device=x.device
+    )
 
 
 @lru_cache(maxsize=None)

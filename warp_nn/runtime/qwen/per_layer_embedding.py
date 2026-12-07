@@ -9,8 +9,7 @@ from typing import Any
 import warp as wp
 
 from warp_nn.runtime.kernels import (
-    _causal_conv_rows_kernel,
-    _update_conv_rows_state_kernel,
+    _launch_causal_conv_rows,
 )
 from warp_nn.runtime.operators import (
     Operation,
@@ -184,25 +183,14 @@ class Qwen4PerLayerEmbedding:
             device=self.device,
         )
         execute_operations(self.normalize_gated, tensors, self.shapes, self.device)
-        wp.launch(
-            _causal_conv_rows_kernel,
-            residual.shape,
-            inputs=[
-                tensors["conv_input"],
-                self.conv_weight,
-                self.unused_conv_bias,
-                self.state,
-                tensors["convolved"],
-                False,
-                self.dilation,
-            ],
-            device=self.device,
-        )
-        wp.launch(
-            _update_conv_rows_state_kernel,
-            residual.shape[1],
-            inputs=[tensors["conv_input"], self.state],
-            device=self.device,
+        _launch_causal_conv_rows(
+            tensors["conv_input"],
+            self.conv_weight,
+            self.unused_conv_bias,
+            self.state,
+            tensors["convolved"],
+            False,
+            self.dilation,
         )
         wp.launch(
             _add_embedding_update,

@@ -6,12 +6,12 @@
 import warp as wp
 
 from warp_nn.runtime.kernels import (
-    _causal_conv_rows_kernel,
     _get_causal_conv_decode_batch_kernels,
     _get_gated_delta_decode_batch_kernel,
     _get_gated_rms_norm_kernel,
     _get_linear_attention_kernel,
     _get_lp_normalization_kernel,
+    _launch_causal_conv_rows,
     _linear_attention_value_blocks,
     _prepare_gated_delta_kernel,
     _update_conv_rows_state_kernel,
@@ -249,27 +249,16 @@ class QwenGatedDeltaPlan:
         for name in ("qkv", "z", "a", "b"):
             self._execute_op(layer[name])
         qkv = self.tensors[layer["qkv"].outputs[0]]
-        wp.launch(
-            _causal_conv_rows_kernel,
-            dim=layer["conv"].shape,
-            inputs=[
-                qkv,
-                self.runner.weights[
-                    f"model.language_model.layers.{index}.linear_attn.conv1d.weight"
-                ],
-                self.runner.zero_bias,
-                self.runner.conv_states[index],
-                layer["conv"],
-                False,
-                1,
+        _launch_causal_conv_rows(
+            qkv,
+            self.runner.weights[
+                f"model.language_model.layers.{index}.linear_attn.conv1d.weight"
             ],
-            device=self.device,
-        )
-        wp.launch(
-            _update_conv_rows_state_kernel,
-            dim=qkv.shape[1],
-            inputs=[qkv, self.runner.conv_states[index]],
-            device=self.device,
+            self.runner.zero_bias,
+            self.runner.conv_states[index],
+            layer["conv"],
+            False,
+            1,
         )
         self._prepare_linear_attention(layer, index)
         state = self.runner.recurrent_states[index]
