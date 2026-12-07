@@ -8,6 +8,7 @@ from typing import Any
 
 import warp as wp
 
+from warp_nn.runtime._cuda import project_fp8_expert_decode
 from warp_nn.runtime.kernels import _decode_e4m3
 from warp_nn.runtime.operators import FusedSwiGLUPlan, LinearPlan
 
@@ -178,6 +179,29 @@ def _get_expert_projection(dtype, block_shape):
         wp.tile_store(output[row, slot], result, offset=(column,))
 
     return tile_out, project
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _project_fp8_decode(
+    x: wp.array3d[wp.bfloat16],
+    indices: wp.array2d[wp.int32],
+    weights: wp.array3d[wp.uint8],
+    scales: wp.array3d[wp.float32],
+    output: wp.array3d[wp.bfloat16],
+):
+    row, slot, tile = wp.tid()
+    project_fp8_expert_decode(
+        x,
+        weights,
+        scales,
+        output,
+        slot,
+        tile,
+        indices[row, slot],
+        weights.shape[1],
+        weights.shape[2],
+        x.shape[1],
+    )
 
 
 @wp.kernel(enable_backward=False, module="unique")
@@ -371,6 +395,19 @@ class QwenMoEPlan:
             self.tile_out, self.project = _get_grouped_expert_projection(
                 x.dtype, block_shape
             )
+        elif (
+            rows == 1
+            and self.device.is_cuda
+            and self.device.arch >= 100
+            and x.dtype == wp.bfloat16
+            and block_shape == (128, 128)
+            and hidden % 128 == intermediate % 128 == 0
+            and all(
+                array.is_contiguous and array.ptr % 16 == 0
+                for array in (x, self.up, self.down, self.up_scales, self.down_scales)
+            )
+        ):
+            self.tile_out, self.project = 4, _project_fp8_decode
         else:
             self.tile_out, self.project = _get_expert_projection(x.dtype, block_shape)
         self.up_output = buffer("up", (rows, top_k, 2 * intermediate))

@@ -633,6 +633,76 @@ def encode_ue4m3(value: float) -> int: ...
 
 @wp.func_native(
     """
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const int lane = threadIdx.x & 31;
+    const int column = tile * 4 + (threadIdx.x >> 5);
+    const auto* input = x.data + min(slot, input_slots - 1) * inner;
+    const auto* matrix_row = weights.data + ((int64_t)expert * columns + column) * inner;
+    const auto* block_scales = scales.data
+        + ((int64_t)expert * (columns / 128) + column / 128) * (inner / 128);
+    float totals[4] = {};
+    for (int block = 0; block < inner / 128; ++block) {
+        const int offset = block * 128 + lane * 4;
+        const unsigned packed = *reinterpret_cast<const unsigned*>(matrix_row + offset);
+        const uint2 activations = *reinterpret_cast<const uint2*>(input + offset);
+        const unsigned short lo = packed, hi = packed >> 16;
+        unsigned first, second;
+        asm ("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(first) : "h"(lo));
+        asm ("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(second) : "h"(hi));
+        const unsigned halves[2] = {first, second};
+        const unsigned words[2] = {activations.x, activations.y};
+        const float scale = block_scales[block];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const unsigned short a = halves[i], b = halves[i] >> 16;
+            float wa, wb;
+            asm ("cvt.f32.f16 %0, %1;" : "=f"(wa) : "h"(a));
+            asm ("cvt.f32.f16 %0, %1;" : "=f"(wb) : "h"(b));
+            // Match the shared finite decoder for the reserved FP8 byte values.
+            const unsigned bytes = packed >> (16 * i);
+            if ((bytes & 127u) == 127u)
+                wa = (bytes & 128u) ? -480.0f : 480.0f;
+            if ((bytes & 0x7f00u) == 0x7f00u)
+                wb = (bytes & 0x8000u) ? -480.0f : 480.0f;
+            totals[i * 2] = fmaf(__uint_as_float(words[i] << 16),
+                float(wp::bfloat16(wa * scale)), totals[i * 2]);
+            totals[i * 2 + 1] = fmaf(__uint_as_float(words[i] & 0xffff0000u),
+                float(wp::bfloat16(wb * scale)), totals[i * 2 + 1]);
+        }
+    }
+    // Reproduce the tile sum: reduce each contiguous 32-column chunk, then add
+    // the four chunk sums in order. Each lane holds four adjacent columns.
+    #pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            totals[i] += __shfl_down_sync(0xffffffffu, totals[i], offset, 8);
+    }
+    const float partial = (totals[0] + totals[2]) + (totals[1] + totals[3]);
+    const float chunk1 = __shfl_sync(0xffffffffu, partial, 8);
+    const float chunk2 = __shfl_sync(0xffffffffu, partial, 16);
+    const float chunk3 = __shfl_sync(0xffffffffu, partial, 24);
+    if (lane == 0)
+        output.data[slot * columns + column] = wp::bfloat16(((partial + chunk1) + chunk2) + chunk3);
+#endif
+"""
+)
+def project_fp8_expert_decode(
+    x: wp.array3d[wp.bfloat16],
+    weights: wp.array3d[wp.uint8],
+    scales: wp.array3d[wp.float32],
+    output: wp.array3d[wp.bfloat16],
+    slot: int,
+    tile: int,
+    expert: int,
+    columns: int,
+    inner: int,
+    input_slots: int,
+): ...
+
+
+@wp.func_native(
+    """
     const unsigned bits = unsigned(encoded) & 0xffu;
     const unsigned exponent = (bits >> 3) & 15u;
     const float mantissa = static_cast<float>(bits & 7u);
