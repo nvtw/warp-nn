@@ -86,13 +86,17 @@ def test_vocabulary_top_k_keeps_rows_and_ties_separate(top_k):
     vocab = 8325
     source = np.random.default_rng(42).integers(-8, 9, (3, 2, vocab)).astype(np.float32)
     source[:, 0] = 100
+    source[0, -1] = 0
+    source[0, -1, ::2] = -0.0
+    source[1, -1] = -np.inf
     logits = wp.array(source, dtype=wp.bfloat16, device="cuda")
     values, tokens = _VocabularyTopK.allocate(logits, top_k).execute(logits)
     expected = np.argsort(-source[:, -1], axis=1, kind="stable")[:, :top_k]
     np.testing.assert_array_equal(tokens.numpy(), expected)
-    np.testing.assert_array_equal(
-        values.numpy(), np.take_along_axis(source[:, -1], expected, axis=1)
-    )
+    selected = np.take_along_axis(source[:, -1], expected, axis=1)
+    actual = values.numpy()
+    np.testing.assert_array_equal(actual, selected)
+    np.testing.assert_array_equal(np.signbit(actual), np.signbit(selected))
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA unavailable")

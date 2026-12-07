@@ -643,6 +643,21 @@ def get_bidirectional_attention_d128(dtype: type):
 def encode_ue4m3(value: float) -> int: ...
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    if (token == 2147483647 || isnan(value))
+        return uint64_t(0);
+    const uint32_t bits = value == 0.0f ? 0 : __float_as_uint(value);
+    // The high word orders floats, and the low word favors smaller token IDs.
+    const uint32_t ordered = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+    return (uint64_t(ordered) << 32) | (0xffffffffu - uint32_t(token));
+#else
+    return uint64_t(0);
+#endif
+""")
+def top_k_ordered_key(value: wp.float32, token: wp.int32) -> wp.uint64: ...
+
+
 @wp.func_native(
     """
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000

@@ -39,6 +39,7 @@ from warp_nn.runtime._cuda import (
     subgroup_sum,
     subgroup_max_broadcast,
     quantize_e2m1_pair,
+    top_k_ordered_key,
     warp_max_broadcast,
 )
 from warp_nn.utils.config import get_kernel_config
@@ -4646,28 +4647,16 @@ def _get_top_k_kernels(tile_width: int, top_k: int, dtype: type):
         return index + offset
 
     @wp.func
-    def mask_logit(value: DTYPE, index: wp.int32, vocabulary: wp.int32):
-        return wp.float32(DTYPE(value)) if index < vocabulary else wp.float32(-wp.inf)
+    def to_float(value: DTYPE):
+        return wp.float32(DTYPE(value))
 
     @wp.func
     def mask_token(index: wp.int32, vocabulary: wp.int32):
         return index if index < vocabulary else wp.int32(2147483647)
 
     @wp.func
-    def remove_selected(value: wp.float32, index: wp.int32, selected: wp.int32):
-        return wp.float32(-wp.inf) if index == selected else value
-
-    @wp.func
-    def remove_selected_token(token: wp.int32, index: wp.int32, selected: wp.int32):
-        return wp.int32(2147483647) if index == selected else token
-
-    @wp.func
-    def matching_token(value: wp.float32, token: wp.int32, maximum: wp.float32):
-        return token if value == maximum else wp.int32(2147483647)
-
-    @wp.func
-    def mask_merge_value(value: wp.float32, index: wp.int32, count: wp.int32):
-        return value if index < count else wp.float32(-wp.inf)
+    def remove_selected(key: wp.uint64, index: wp.int32, selected: wp.int32):
+        return wp.uint64(0) if index == selected else key
 
     @wp.func
     def mask_merge_token(token: wp.int32, index: wp.int32, count: wp.int32):
@@ -4688,31 +4677,24 @@ def _get_top_k_kernels(tile_width: int, top_k: int, dtype: type):
         indices = wp.tile_map(add_offset, local_indices, offset)
         active_tokens = wp.tile_map(mask_token, indices, vocabulary)
         candidates = wp.tile_map(
-            mask_logit,
+            to_float,
             wp.tile_load(
                 logits[row, logits.shape[1] - 1], shape=TILE_WIDTH, offset=offset
             ),
-            indices,
-            vocabulary,
         )
+        keys = wp.tile_map(top_k_ordered_key, candidates, active_tokens)
         for rank in range(TOP_K):
-            maximum = wp.tile_extract(wp.tile_max(candidates), 0)
-            tied_tokens = wp.tile_map(
-                matching_token, candidates, active_tokens, maximum
+            selected = wp.tile_extract(wp.tile_argmax(keys), 0)
+            valid = wp.tile_extract(keys, selected) != wp.uint64(0)
+            value = wp.tile_extract(candidates, selected)
+            token = wp.tile_extract(active_tokens, selected)
+            values[row, partial * TOP_K + rank] = (
+                value if valid else wp.float32(-wp.inf)
             )
-            local_token = wp.tile_extract(wp.tile_argmin(tied_tokens), 0)
-            values[row, partial * TOP_K + rank] = wp.tile_extract(
-                candidates, local_token
+            tokens[row, partial * TOP_K + rank] = (
+                token if valid else wp.int32(2147483647)
             )
-            tokens[row, partial * TOP_K + rank] = wp.tile_extract(
-                active_tokens, local_token
-            )
-            candidates = wp.tile_map(
-                remove_selected, candidates, local_indices, local_token
-            )
-            active_tokens = wp.tile_map(
-                remove_selected_token, active_tokens, local_indices, local_token
-            )
+            keys = wp.tile_map(remove_selected, keys, local_indices, selected)
 
     @wp.kernel(enable_backward=False, module="unique")
     def merge_top_k(
@@ -4728,36 +4710,26 @@ def _get_top_k_kernels(tile_width: int, top_k: int, dtype: type):
         local_indices = wp.tile_arange(0, MERGE_CANDIDATES, dtype=wp.int32)
         indices = wp.tile_map(add_offset, local_indices, offset)
         count = input_groups * TOP_K
-        candidates = wp.tile_map(
-            mask_merge_value,
-            wp.tile_load(values[row], shape=MERGE_CANDIDATES, offset=offset),
-            indices,
-            count,
-        )
+        candidates = wp.tile_load(values[row], shape=MERGE_CANDIDATES, offset=offset)
         active_tokens = wp.tile_map(
             mask_merge_token,
             wp.tile_load(tokens[row], shape=MERGE_CANDIDATES, offset=offset),
             indices,
             count,
         )
+        keys = wp.tile_map(top_k_ordered_key, candidates, active_tokens)
         for rank in range(TOP_K):
-            maximum = wp.tile_extract(wp.tile_max(candidates), 0)
-            tied_tokens = wp.tile_map(
-                matching_token, candidates, active_tokens, maximum
+            selected = wp.tile_extract(wp.tile_argmax(keys), 0)
+            valid = wp.tile_extract(keys, selected) != wp.uint64(0)
+            value = wp.tile_extract(candidates, selected)
+            token = wp.tile_extract(active_tokens, selected)
+            output_values[row, group * TOP_K + rank] = (
+                value if valid else wp.float32(-wp.inf)
             )
-            selected = wp.tile_extract(wp.tile_argmin(tied_tokens), 0)
-            output_values[row, group * TOP_K + rank] = wp.tile_extract(
-                candidates, selected
+            output_tokens[row, group * TOP_K + rank] = (
+                token if valid else wp.int32(2147483647)
             )
-            output_tokens[row, group * TOP_K + rank] = wp.tile_extract(
-                active_tokens, selected
-            )
-            candidates = wp.tile_map(
-                remove_selected, candidates, local_indices, selected
-            )
-            active_tokens = wp.tile_map(
-                remove_selected_token, active_tokens, local_indices, selected
-            )
+            keys = wp.tile_map(remove_selected, keys, local_indices, selected)
 
     return partial_top_k, merge_top_k
 
