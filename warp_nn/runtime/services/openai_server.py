@@ -809,6 +809,9 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
             self._error(APIError("Not found", status=404))
 
     def do_POST(self):
+        close_after_request = self.close_connection
+        # Early rejections can leave an unread body in the HTTP input stream.
+        self.close_connection = True
         try:
             path = urlsplit(self.path).path
             desktop = self._server.desktop_tools if path == "/desktop/tools" else None
@@ -822,7 +825,12 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
             limit = 32 if desktop is None else 8
             if length <= 0 or length > limit * 1024 * 1024:
                 raise APIError("Invalid request body size")
-            request = json.loads(self.rfile.read(length))
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise APIError("Incomplete request body")
+            request = json.loads(body)
+            del body
+            self.close_connection = close_after_request
             if not isinstance(request, Mapping):
                 raise APIError("Request body must be a JSON object")
             if desktop is not None:
@@ -891,6 +899,8 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 

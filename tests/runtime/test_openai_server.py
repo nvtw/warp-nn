@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+from http.client import HTTPConnection
 import json
 import threading
 import time
@@ -152,6 +153,32 @@ def _serve(text, enable_thinking=False):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread, tokenizer
+
+
+def test_chat_client_can_retry_after_an_authentication_error():
+    server, thread, _ = _serve("Hi")
+    server.api_key = "test-key"
+    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+    path = "/v1/chat/completions"
+    body = json.dumps(_chat([{"role": "user", "content": "Hello"}]))
+    headers = {"Content-Type": "application/json"}
+    try:
+        connection.request("POST", path, body, headers)
+        with connection.getresponse() as response:
+            assert response.status == 401
+            assert response.will_close
+            response.read()
+        headers["Authorization"] = "Bearer test-key"
+        connection.request("POST", path, body, headers)
+        with connection.getresponse() as response:
+            assert response.status == 200
+            assert not response.will_close
+            assert json.load(response)["choices"][0]["message"]["content"] == "Hi"
+    finally:
+        connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_chat_completions_reuses_exact_runner_prefix():

@@ -182,7 +182,10 @@ def test_isolated_file_worker_and_regex_search(tmp_path):
         result = tools.execute(
             "search_files", {"query": r"value=[0-9]", "regex": True, "max_results": 2}
         )
-        assert "src/0.py:1:value=0" in result and "offset=2" in result
+        if tools._rg:
+            assert "src/0.py:1:value=0" in result and "offset=2" in result
+        else:
+            assert result == "Error: regex search requires the system ripgrep executable"
         result = tools.execute(
             "search_files", {"query": "value=", "offset": 2, "max_results": 2}
         )
