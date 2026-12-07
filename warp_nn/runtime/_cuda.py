@@ -636,7 +636,7 @@ def encode_ue4m3(value: float) -> int: ...
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     const int lane = threadIdx.x & 31;
     const int column = tile * 4 + (threadIdx.x >> 5);
-    const auto* input = x.data + min(slot, input_slots - 1) * inner;
+    const auto* input = x.data + (row * input_slots + min(slot, input_slots - 1)) * inner;
     const auto* matrix_row = weights.data + ((int64_t)expert * columns + column) * inner;
     const auto* block_scales = scales.data
         + ((int64_t)expert * (columns / 128) + column / 128) * (inner / 128);
@@ -683,7 +683,8 @@ def encode_ue4m3(value: float) -> int: ...
     const float chunk2 = __shfl_sync(0xffffffffu, partial, 16);
     const float chunk3 = __shfl_sync(0xffffffffu, partial, 24);
     if (lane == 0)
-        output.data[slot * columns + column] = wp::bfloat16(((partial + chunk1) + chunk2) + chunk3);
+        output.data[(row * output.shape[1] + slot) * columns + column] =
+            wp::bfloat16(((partial + chunk1) + chunk2) + chunk3);
 #endif
 """
 )
@@ -692,6 +693,7 @@ def project_fp8_expert_decode(
     weights: wp.array3d[wp.uint8],
     scales: wp.array3d[wp.float32],
     output: wp.array3d[wp.bfloat16],
+    row: int,
     slot: int,
     tile: int,
     expert: int,

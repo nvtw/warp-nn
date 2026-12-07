@@ -488,15 +488,15 @@ def test_qwen_router_normalizes_each_weight_once_across_warps():
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
-@pytest.mark.parametrize("input_slots", [1, 3])
-def test_fp8_expert_decode_matches_tiled_projection(input_slots):
+@pytest.mark.parametrize("rows,input_slots", [(1, 1), (1, 3), (4, 1), (8, 3)])
+def test_fp8_expert_decode_matches_tiled_projection(rows, input_slots):
     device = wp.get_device("cuda")
     if device.arch < 100:
         pytest.skip("requires Blackwell")
     rng = np.random.default_rng(23)
     dtype = wp.bfloat16
     x = wp.array(
-        rng.normal(size=(1, input_slots, 256)).astype(np.float32),
+        rng.normal(size=(rows, input_slots, 256)).astype(np.float32),
         dtype=dtype,
         device=device,
     )
@@ -506,8 +506,9 @@ def test_fp8_expert_decode_matches_tiled_projection(input_slots):
         rng.uniform(0.001, 0.005, size=(4, 1, 2)).astype(np.float32),
         device=device,
     )
-    indices = wp.array([[3, 0, 2]], dtype=wp.int32, device=device)
-    expected = wp.empty((1, 3, 128), dtype=dtype, device=device)
+    routes = np.arange(rows * 3, dtype=np.int32).reshape(rows, 3) % 4
+    indices = wp.array(routes, device=device)
+    expected = wp.empty((rows, 3, 128), dtype=dtype, device=device)
     actual = wp.empty_like(expected)
     tile, reference = _get_expert_projection(dtype, (128, 128))
     for kernel, width, output in (
@@ -516,7 +517,7 @@ def test_fp8_expert_decode_matches_tiled_projection(input_slots):
     ):
         wp.launch_tiled(
             kernel,
-            dim=(1, 3, 128 // width),
+            dim=(rows, 3, 128 // width),
             inputs=[x, indices, weights, scales, output],
             block_dim=128,
             device=device,

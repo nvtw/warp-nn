@@ -195,6 +195,7 @@ def _project_fp8_decode(
         weights,
         scales,
         output,
+        row,
         slot,
         tile,
         indices[row, slot],
@@ -396,7 +397,7 @@ class QwenMoEPlan:
                 x.dtype, block_shape
             )
         elif (
-            rows == 1
+            rows <= 8
             and self.device.is_cuda
             and self.device.arch >= 100
             and x.dtype == wp.bfloat16
