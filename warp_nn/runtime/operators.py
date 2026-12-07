@@ -123,17 +123,20 @@ def _allocate_partitioned_gqa(
     heads_per_group: int | None = None,
     kv_heads: int | None = None,
     mapped: bool = False,
+    indexed: bool = False,
 ):
     """Allocate one reusable workspace for partitioned decode attention."""
     default_rows, default_heads = _attention_group_geometry(
         heads, kv_heads, head_size, rows
     )
     if rows_per_group is None:
-        rows_per_group = default_rows
+        rows_per_group = 1 if indexed else default_rows
+    if indexed and rows_per_group != 1:
+        raise ValueError("Indexed attention needs a separate key selection per query row")
     if heads_per_group is None:
         heads_per_group = default_heads
     block_dim, partitions, kernels = _get_partitioned_gqa_attention_kernels(
-        head_size, dtype, partitions, rows_per_group, heads_per_group, mapped
+        head_size, dtype, partitions, rows_per_group, heads_per_group, mapped, indexed
     )
     items = rows * heads * partitions
     return (
@@ -163,8 +166,10 @@ def _launch_partitioned_gqa(
     device,
     sequence_length: int | None = None,
     slot_indices=None,
+    *,
+    selected_keys=None,
 ):
-    """Launch partitioned decode attention using a reusable workspace."""
+    """Launch partitioned attention. Indexed plans use per-row counts in sequence_end."""
     (
         block_dim,
         partitions,
@@ -183,25 +188,28 @@ def _launch_partitioned_gqa(
     row_groups = (sequence_length + rows_per_group - 1) // rows_per_group
     batches = query.shape[0] // (query_heads * sequence_length)
     partial_kernel = kernels[2] if window and len(kernels) > 2 else kernels[0]
+    inputs = [
+        query,
+        key,
+        value,
+        sequence_end,
+        sequence_end if slot_indices is None else slot_indices,
+        partial_maximum,
+        partial_denominator,
+        partial_output,
+        query_heads,
+        kv_heads,
+        sequence_length,
+        total_length,
+        scale,
+        window,
+    ]
+    if len(kernels) == 2 or window:
+        inputs.append(selected_keys)
     wp.launch_tiled(
         partial_kernel,
         dim=batches * row_groups * groups_per_batch * partitions,
-        inputs=[
-            query,
-            key,
-            value,
-            sequence_end,
-            sequence_end if slot_indices is None else slot_indices,
-            partial_maximum,
-            partial_denominator,
-            partial_output,
-            query_heads,
-            kv_heads,
-            sequence_length,
-            total_length,
-            scale,
-            window,
-        ],
+        inputs=inputs,
         block_dim=block_dim,
         device=device,
     )

@@ -8,9 +8,193 @@ import warp as wp
 from tests.utilities import write_safetensors
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
+from warp_nn.runtime.operators import _allocate_partitioned_gqa, _launch_partitioned_gqa
 from warp_nn.runtime.qwen.gated_residual import Qwen4GatedResidual
 from warp_nn.runtime.qwen.ngram import QwenNGramEmbedding, QwenNGramIndex
 from warp_nn.runtime.qwen.per_layer_embedding import Qwen4PerLayerEmbedding
+from warp_nn.runtime.qwen.sparse_attention import (
+    Qwen4SparseIndexer,
+    Qwen4SparseKeySelector,
+)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_qsa_compressed_state_matches_chunked_prefill():
+    rng = np.random.default_rng(21)
+    rows, heads, width, rotary_dim, group_size = 13, 4, 32, 16, 4
+    x = rng.normal(size=(rows, width)).astype(np.float16)
+    projection = rng.normal(0, 0.1, size=((heads + 1) * width, width)).astype(
+        np.float16
+    )
+    k_norm = rng.normal(0, 0.1, size=width).astype(np.float16)
+    angles = (
+        np.arange(rows)[:, None] * np.geomspace(1.0, 1e-3, rotary_dim // 2)[None, :]
+    )
+    cosine, sine = (fn(angles).astype(np.float16) for fn in (np.cos, np.sin))
+    device = "cuda:0"
+    weights = {
+        "index_qk_proj.weight": wp.array(projection, device=device),
+        "q_layernorm.weight": wp.zeros(width, dtype=wp.float16, device=device),
+        "k_layernorm.weight": wp.array(k_norm, device=device),
+    }
+    rotary = tuple(wp.array(table, device=device) for table in (cosine, sine))
+    all_indices = []
+    for boundaries in ((0, rows), (0, 2, 3, 9, 12, rows)):
+        tail = wp.empty((group_size, width), dtype=wp.float16, device=device)
+        compressed = wp.empty(
+            (rows // group_size, width), dtype=wp.float16, device=device
+        )
+        result = []
+        for start, stop in zip(boundaries[:-1], boundaries[1:]):
+            selector = Qwen4SparseKeySelector(
+                stop - start,
+                compressed.shape[0],
+                heads,
+                width,
+                group_size,
+                8,
+                wp.float16,
+                device,
+            )
+            indexer = Qwen4SparseIndexer(
+                wp.array(x[start:stop], device=device),
+                weights,
+                "",
+                selector,
+                compressed,
+                tail,
+                rotary,
+                rotary_dim,
+                1e-6,
+            )
+            end = wp.array([stop - 1], dtype=wp.int32, device=device)
+            positions = wp.array(
+                np.broadcast_to(np.arange(start, stop), (3, stop - start)).copy(),
+                dtype=wp.int64,
+                device=device,
+            )
+            indices, counts = indexer.select(end, positions)
+            for row, count in zip(indices.numpy(), counts.numpy()):
+                result.append(sorted(row[:count]))
+        all_indices.append(result)
+        pooled = (x[: rows // group_size * group_size] @ projection[-width:].T).reshape(
+            -1, group_size, width
+        )
+        pooled = (
+            pooled.astype(np.float32).mean(axis=1).astype(np.float16).astype(np.float32)
+        )
+        pooled *= (1.0 + k_norm.astype(np.float32)) / np.sqrt(
+            np.mean(pooled**2, axis=1, keepdims=True) + 1e-6
+        )
+        expected = pooled.astype(np.float16).astype(np.float32)
+        half = rotary_dim // 2
+        halves = expected[:, :rotary_dim].copy()
+        start_cos, start_sin = (
+            table[: rows // group_size * group_size : group_size]
+            for table in (cosine, sine)
+        )
+        expected[:, :half] = halves[:, :half] * start_cos - halves[:, half:] * start_sin
+        expected[:, half:rotary_dim] = (
+            halves[:, half:] * start_cos + halves[:, :half] * start_sin
+        )
+        np.testing.assert_allclose(compressed.numpy(), expected, atol=2e-3)
+    assert all_indices[0] == all_indices[1]
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+@pytest.mark.parametrize("capacity,end", [(2, 7), (37, 135)])
+def test_qsa_selection_keeps_causal_groups_and_incomplete_tail(capacity, end):
+    rng = np.random.default_rng(34)
+    rows, heads, width, group_size, budget = 4, 4, 32, 4, 8
+    query = rng.normal(size=(rows, heads, width)).astype(np.float16)
+    keys = rng.normal(size=(capacity, width)).astype(np.float16)
+    device = "cuda:0"
+    selector = Qwen4SparseKeySelector(
+        rows, capacity, heads, width, group_size, budget, wp.float16, device
+    )
+    args = (
+        wp.array(query.reshape((-1, width)), device=device),
+        wp.array(keys, device=device),
+        wp.array([end], dtype=wp.int32, device=device),
+    )
+    indices, counts = selector.select(*args)
+    if selector.needs_sort:
+        with wp.ScopedCapture(device=device) as capture:
+            selector.select(*args)
+        wp.capture_launch(capture.graph)
+    actual = indices.numpy()
+    counts = counts.numpy().tolist()
+    for row, tokens in enumerate(range(end + 2 - rows, end + 2)):
+        complete = tokens // group_size
+        logits = query[row].astype(np.float32) @ keys[:complete].astype(np.float32).T
+        scores = np.maximum(logits, 0).sum(axis=0)
+        groups = np.argsort(-scores, kind="stable")[: budget // group_size]
+        expected = {
+            int(group) * group_size + index
+            for group in groups
+            for index in range(group_size)
+        } | set(range(complete * group_size, tokens))
+        assert counts[row] == len(expected)
+        assert set(actual[row, : counts[row]]) == expected
+        assert np.all(actual[row, counts[row] :] == -1)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_indexed_attention_uses_independent_key_selection_per_query():
+    rng = np.random.default_rng(24)
+    rows, heads, kv_heads, width, capacity = 3, 4, 2, 32, 96
+    query = rng.normal(size=(heads, rows, width)).astype(np.float16)
+    key = rng.normal(size=(kv_heads, capacity, width)).astype(np.float16)
+    value = rng.normal(size=key.shape).astype(np.float16)
+    selected = np.full((rows, 47), -1, dtype=np.int32)
+    counts = np.array([47, 1, 19], dtype=np.int32)
+    for row, count in enumerate(counts):
+        selected[row, :count] = rng.choice(capacity, size=count, replace=False)
+    expected = np.empty((rows, heads, width), dtype=np.float32)
+    for row, count in enumerate(counts):
+        positions = selected[row, :count]
+        for head in range(heads):
+            kv = head // (heads // kv_heads)
+            logits = (
+                key[kv, positions].astype(np.float32)
+                @ query[head, row].astype(np.float32)
+                / np.sqrt(width)
+            )
+            probabilities = np.exp(logits - logits.max())
+            expected[row, head] = (probabilities / probabilities.sum()) @ value[
+                kv, positions
+            ]
+    device = "cuda:0"
+    workspace = _allocate_partitioned_gqa(
+        heads,
+        width,
+        wp.float16,
+        device,
+        partitions=3,
+        rows=rows,
+        kv_heads=kv_heads,
+        indexed=True,
+    )
+    output = wp.empty((rows, heads * width), dtype=wp.float16, device=device)
+    _launch_partitioned_gqa(
+        workspace,
+        *(
+            wp.array(tensor.reshape((-1, width)), device=device)
+            for tensor in (query, key, value)
+        ),
+        wp.array(counts, device=device),
+        output,
+        heads,
+        kv_heads,
+        capacity,
+        width**-0.5,
+        0,
+        device,
+        selected_keys=wp.array(selected, device=device),
+    )
+    np.testing.assert_allclose(
+        output.numpy().reshape(expected.shape), expected, atol=2e-3, rtol=2e-3
+    )
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

@@ -3890,6 +3890,7 @@ def _create_partitioned_gqa_attention_kernels(
     rows_per_group: int,
     heads_per_group: int,
     mapped: bool = False,
+    indexed: bool = False,
 ):
     """Build blockwise parallel decode attention and its softmax reduction."""
     DTYPE = dtype
@@ -3899,6 +3900,7 @@ def _create_partitioned_gqa_attention_kernels(
     QUERY_GROUP = GROUP * ROWS_PER_GROUP
     KEY_TILE = 16 if head_size == 256 and QUERY_GROUP == 12 else 32
     MAPPED = mapped
+    INDEXED = indexed
 
     @wp.func
     def maximum_value(left: wp.float32, right: wp.float32):
@@ -3977,6 +3979,12 @@ def _create_partitioned_gqa_attention_kernels(
         return base + offset
 
     @wp.func
+    def selected_cache_index(
+        token: wp.int32, offset: wp.int32, count: wp.int32, base: wp.int32
+    ):
+        return base + wp.max(token, 0) if offset < count else base
+
+    @wp.func
     def scale_value(value: wp.float32, scale: wp.float32):
         return value * scale
 
@@ -4000,6 +4008,7 @@ def _create_partitioned_gqa_attention_kernels(
         total_length: int,
         scale: float,
         window: int,
+        selected_keys: wp.array2d[wp.int32],
     ):
         item = wp.tid()
         partition = item % PARTITIONS
@@ -4021,12 +4030,14 @@ def _create_partitioned_gqa_attention_kernels(
         valid_heads = wp.min(GROUP, (kv_head + 1) * queries_per_kv - head_0)
         query_item_0 = (batch * query_heads + head_0) * sequence_length + query_token_0
 
-        first_row_end = (
-            wp.int32(sequence_lengths_minus_one[batch])
-            - sequence_length
-            + query_token_0
-            + 2
-        )
+        sequence_row = batch * sequence_length + query_token_0
+        first_row_end = wp.int32(0)
+        if wp.static(INDEXED):
+            first_row_end = sequence_lengths_minus_one[sequence_row]
+        else:
+            first_row_end = (
+                sequence_lengths_minus_one[batch] - sequence_length + query_token_0 + 2
+            )
         common_end = first_row_end + valid_rows - 1
         common_first = wp.max(0, first_row_end - window) if window > 0 else 0
         key_count = common_end - common_first
@@ -4082,7 +4093,14 @@ def _create_partitioned_gqa_attention_kernels(
             cache_indices = wp.tile_map(
                 circular_cache_index, key_offsets, key_start, total_length, cache_base
             )
-            if window > 0:
+            if wp.static(INDEXED):
+                tokens = wp.tile_load(
+                    selected_keys[sequence_row], shape=(KEY_TILE,), offset=(key_start,)
+                )
+                cache_indices = wp.tile_map(
+                    selected_cache_index, tokens, key_offsets, valid_tile_keys, cache_base
+                )
+            if window > 0 or INDEXED:
                 key_values = wp.tile_load_indexed(
                     key,
                     indices=cache_indices,
@@ -4141,7 +4159,7 @@ def _create_partitioned_gqa_attention_kernels(
                 shape=(QUERY_GROUP, head_size),
             )
             typed_probabilities = wp.tile_astype(probabilities, dtype=DTYPE)
-            if window > 0:
+            if window > 0 or INDEXED:
                 value_values = wp.tile_load_indexed(
                     value,
                     indices=cache_indices,
@@ -4230,6 +4248,7 @@ def _create_partitioned_gqa_attention_kernels(
         and GROUP == 6
         and ROWS_PER_GROUP in (1, 2, 8)
         and not MAPPED
+        and not INDEXED
         and dtype in (wp.float16, wp.bfloat16)
     )
     partial_kernel = (
@@ -4400,9 +4419,10 @@ def _get_partitioned_gqa_attention_kernels(
     rows_per_group: int = 1,
     heads_per_group: int = 4,
     mapped: bool = False,
+    indexed: bool = False,
 ):
     """Return cached partitioned decode attention kernels and their launch dimensions."""
-    key = (head_size, dtype, partitions, rows_per_group, heads_per_group, mapped)
+    key = (head_size, dtype, partitions, rows_per_group, heads_per_group, mapped, indexed)
     if key not in _partitioned_gqa_attention_kernel_cache:
         _partitioned_gqa_attention_kernel_cache[key] = (
             _create_partitioned_gqa_attention_kernels(*key)
