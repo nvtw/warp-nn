@@ -67,7 +67,16 @@ class Qwen4GatedResidual:
     """Plan one Qwen4 residual mixer over fixed-shape activation buffers."""
 
     def __init__(
-        self, residual, weights, prefix, *, groups, epsilon, cublas=None, scratch=None
+        self,
+        residual,
+        weights,
+        prefix,
+        *,
+        groups,
+        epsilon,
+        cublas=None,
+        scratch=None,
+        stable_rows=False,
     ):
         rows, channels = residual.shape
         if groups < 1 or channels % groups:
@@ -104,7 +113,14 @@ class Qwen4GatedResidual:
                 Operation("Linear", ["normalized", "inject"], ["inject_logits"]),
             )
         for op in (down, *self.project_gates):
-            plan_linear(op, self.tensors, self.shapes, self.device, cublas=cublas)
+            plan_linear(
+                op,
+                self.tensors,
+                self.shapes,
+                self.device,
+                cublas=cublas,
+                stable_rows=stable_rows,
+            )
         if self.shapes["mix_logits"] != residual.shape:
             raise ValueError(
                 "Qwen4 residual mix projection must match the residual width"

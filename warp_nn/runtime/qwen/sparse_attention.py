@@ -92,6 +92,7 @@ class Qwen4SparseIndexer:
         rotary_dim,
         epsilon,
         cublas=None,
+        stable_rows=False,
     ):
         self.selector = selector
         self.rows = selector.rows
@@ -127,7 +128,14 @@ class Qwen4SparseIndexer:
         }
         self.shapes = {name: array.shape for name, array in self.tensors.items()}
         projection = Operation("Linear", ["source", "weight"], ["projected"])
-        plan_linear(projection, self.tensors, self.shapes, self.device, cublas=cublas)
+        plan_linear(
+            projection,
+            self.tensors,
+            self.shapes,
+            self.device,
+            cublas=cublas,
+            stable_rows=stable_rows,
+        )
         if self.shapes["projected"] != (self.rows, (self.heads + 1) * self.width):
             raise ValueError("Qwen4 needs one compressed index key head")
         # The key head is the final slice of each row. Copy the query heads into

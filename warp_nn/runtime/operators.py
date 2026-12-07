@@ -429,7 +429,7 @@ def _exec_linear(op, tensors, shapes, device):
                 op.attrs["_kernel"],
                 dim=(weight.shape[0] // outputs_per_group) * 32,
                 inputs=[x, weight, output, op.attrs["_inner"]],
-                block_dim=128,
+                block_dim=32 if outputs_per_group == 1 else 128,
                 device=device,
             )
         elif op.attrs.get("_vector_kernel"):
@@ -468,8 +468,10 @@ def plan_linear(
     device,
     cublas=None,
     quantized_activation_cache=None,
+    *,
+    stable_rows=False,
 ):
-    """Allocate and specialize a dense projection operation."""
+    """Allocate a projection, optionally keeping reduction order across short row counts."""
     rows, inner = shapes[op.inputs[0]]
     columns, weight_inner = shapes[op.inputs[1]]
     if weight_inner != inner:
@@ -688,13 +690,10 @@ def plan_linear(
     tensors[op.outputs[0]] = output
     shapes[op.outputs[0]] = output.shape
     op.attrs.update({"_rows": rows, "_columns": columns, "_inner": inner})
-    grouped_decode = (
+    aligned_decode = (
         device.is_cuda
-        and rows == 1
         and dtype in (wp.float16, wp.bfloat16)
-        and columns % 8 == 0
         and inner % 8 == 0
-        and (columns + 31) // 32 >= device.sm_count
         and activation.is_contiguous
         and weight.is_contiguous
         and output.is_contiguous
@@ -702,31 +701,36 @@ def plan_linear(
         and weight.ptr % 16 == 0
         and output.ptr % 16 == 0
     )
-    small_batch_grouped = (
-        bool(op.attrs.get("_small_batch_decode"))
+    wide = (
+        aligned_decode and columns % 8 == 0 and (columns + 31) // 32 >= device.sm_count
+    )
+    grouped_decode = rows == 1 and wide
+    stable_rows = (
+        stable_rows
         and device.is_cuda
-        and rows in (2, 4, 8)
         and dtype in (wp.float16, wp.bfloat16)
-        and columns % 8 == 0
-        and inner % 8 == 0
-        and (columns + 31) // 32 >= device.sm_count
-        and activation.is_contiguous
-        and weight.is_contiguous
-        and output.is_contiguous
-        and activation.ptr % 16 == 0
-        and weight.ptr % 16 == 0
-        and output.ptr % 16 == 0
+        and rows in (1, 2, 4, 8)
+    )
+    small_batch_grouped = aligned_decode and (
+        (stable_rows and columns >= 32)
+        or (wide and rows in (2, 4, 8) and op.attrs.get("_small_batch_decode"))
     )
     if grouped_decode:
         op.attrs["_kernel"] = _get_grouped_decode_linear_kernel(dtype)
         op.attrs["_grouped_decode_kernel"] = True
     elif small_batch_grouped:
-        outputs_per_group = int(op.attrs.get("_small_batch_outputs_per_group", 8))
+        if stable_rows:
+            outputs_per_group = 4 if columns >= 1024 and columns % 4 == 0 else 1
+        else:
+            outputs_per_group = int(op.attrs.get("_small_batch_outputs_per_group", 8))
         op.attrs["_kernel"] = _get_small_batch_grouped_linear_kernel(
             dtype, rows, outputs_per_group
         )
         op.attrs["_small_batch_grouped_kernel"] = True
         op.attrs["_small_batch_outputs_per_group"] = outputs_per_group
+    elif stable_rows:
+        op.attrs["_kernel"] = _get_linear_vector_kernel(dtype)
+        op.attrs["_vector_kernel"] = True
     elif cublas is not None and device.is_cuda and dtype in (wp.float16, wp.bfloat16):
         op.attrs["_cublas"] = cublas
     elif device.is_cuda:
@@ -3821,7 +3825,7 @@ class Snake1dPlan:
 class LinearPlan:
     """Fixed-shape bias-free dense projection through the shared GEMM planner."""
 
-    def __init__(self, x, weight, *, cublas=None):
+    def __init__(self, x, weight, *, cublas=None, stable_rows=False):
         if x.ndim < 2 or weight.ndim != 2 or x.shape[-1] != weight.shape[1]:
             raise ValueError("linear projection geometry is incompatible")
         if weight.dtype != x.dtype or weight.device != x.device:
@@ -3832,7 +3836,12 @@ class LinearPlan:
         self._shapes = {name: value.shape for name, value in self._tensors.items()}
         self._operation = Operation("Linear", ["x", "weight"], ["projected"])
         plan_linear(
-            self._operation, self._tensors, self._shapes, x.device, cublas=cublas
+            self._operation,
+            self._tensors,
+            self._shapes,
+            x.device,
+            cublas=cublas,
+            stable_rows=stable_rows,
         )
         self.output = self._tensors["projected"].reshape(
             (*x.shape[:-1], weight.shape[0])

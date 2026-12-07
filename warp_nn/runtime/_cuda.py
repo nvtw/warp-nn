@@ -1001,10 +1001,8 @@ def get_small_batch_grouped_projection(
         native_type, native_bf16 = "wp::bfloat16", "1"
     else:
         raise TypeError("Small-batch grouped projection requires FP16 or BF16")
-    if batch_rows not in (2, 4, 8) or group_outputs not in (4, 8):
-        raise ValueError(
-            "Small-batch grouped projection requires 2/4/8 rows and 4/8 outputs"
-        )
+    if batch_rows not in (1, 2, 4, 8) or group_outputs not in (1, 4, 8):
+        raise ValueError("Unsupported small-batch grouped projection geometry")
     snippet = (
         _SMALL_BATCH_GROUPED_PROJECTION.replace("NATIVE_TYPE", native_type)
         .replace("NATIVE_BF16", native_bf16)

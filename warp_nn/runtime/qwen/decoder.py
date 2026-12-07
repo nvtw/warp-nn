@@ -58,6 +58,7 @@ class QwenDecoderPlan(QwenGatedDeltaPlan):
             self.device,
             cublas=self.runner.cublas,
             quantized_activation_cache=quantized_activation_cache,
+            stable_rows=getattr(self, "stable_rows", False),
         )
         op.attrs["_sequence"] = (op,)
         return op

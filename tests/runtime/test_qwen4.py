@@ -228,7 +228,9 @@ def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
-def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path):
+def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
+    tmp_path, monkeypatch
+):
     rng = np.random.default_rng(62)
     hidden, head, rank, groups, vocab, experts = 32, 32, 8, 2, 24, 3
     channels = hidden * groups
@@ -462,6 +464,50 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
     for token in [7, *verified_tokens]:
         logits = runner.decode(token)
     np.testing.assert_allclose(speculative, logits.numpy(), atol=2e-3, rtol=5e-2)
+
+    class Draft:
+        block_size = 4
+
+        def __init__(self, target, _path):
+            self.width = target.hidden_size
+
+        def reset(self):
+            self.sequence_length = 0
+
+        def append_context(self, captures, start):
+            assert start == self.sequence_length
+            assert captures.shape[1] == self.width
+            assert np.isfinite(captures.numpy().astype(np.float32)).all()
+            self.sequence_length += captures.shape[0]
+
+        def propose(self, _anchor):
+            return [5, 6, 7]
+
+    monkeypatch.setattr("warp_nn.runtime.qwen.dflash.DFlash2Draft", Draft)
+    draft_path = tmp_path / "draft"
+    draft_path.mkdir()
+    (draft_path / "config.json").write_text(
+        json.dumps({"dflash_config": {"target_layer_ids": [0]}})
+    )
+    dflash = create_text_runner(
+        tmp_path, cache_capacity=16, prefill_chunk_size=8, dflash_path=draft_path
+    )
+    dflash.prefill(prefix)
+    block = [7, 5, 6, 8]
+    verified = dflash._verify_rows(dflash._verification_plan(4), block).numpy()
+    dflash.prefill(prefix)
+    sequential = np.concatenate([dflash.decode(token).numpy() for token in block])
+    np.testing.assert_array_equal(verified, sequential)
+    dflash.prefill(prefix)
+    proposed, accepted = dflash.decode_dflash(7, sample=lambda *_: vocab - 1)
+    assert accepted == 0 and proposed == [vocab - 1]
+    assert dflash.sequence_length == dflash.dflash.sequence_length == len(prefix) + 1
+    speculative = dflash.decode(proposed[0]).numpy()
+    runner.prefill(prefix)
+    runner.decode(7)
+    np.testing.assert_allclose(
+        speculative, runner.decode(proposed[0]).numpy(), atol=2e-3, rtol=5e-2
+    )
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

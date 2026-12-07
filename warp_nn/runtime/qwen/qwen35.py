@@ -688,30 +688,11 @@ class Qwen35Runner(QwenVisionRunner, AutoregressiveRunner):
         self.dflash_path = None if dflash_path is None else Path(dflash_path)
         self.dflash_target_layers = ()
         if self.dflash_path is not None:
-            try:
-                draft_config = json.loads(
-                    (self.dflash_path / "config.json").read_text(encoding="utf-8")
-                )
-                self.dflash_target_layers = tuple(
-                    int(index)
-                    for index in draft_config["dflash_config"]["target_layer_ids"]
-                )
-            except (
-                OSError,
-                KeyError,
-                TypeError,
-                ValueError,
-                json.JSONDecodeError,
-            ) as exc:
-                raise ValueError("Invalid DFlash checkpoint configuration") from exc
-            if (
-                not self.dflash_target_layers
-                or len(set(self.dflash_target_layers)) != len(self.dflash_target_layers)
-                or min(self.dflash_target_layers) < 0
-                or max(self.dflash_target_layers)
-                >= int(self.config["num_hidden_layers"])
-            ):
-                raise ValueError("DFlash target layers are incompatible with Qwen")
+            from .dflash import dflash_target_layers
+
+            self.dflash_target_layers = dflash_target_layers(
+                self.dflash_path, int(self.config["num_hidden_layers"])
+            )
         if self.use_mtp and self.dflash_path is not None:
             raise ValueError("Qwen MTP and DFlash cannot be enabled together")
         if self.use_mtp and int(self.config.get("mtp_num_hidden_layers", 0)) != 1:

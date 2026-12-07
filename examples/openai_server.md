@@ -63,6 +63,20 @@ For local image chat, run `examples/qwen_chat.py` with the same checkpoint and
 Add `--mtp` to use the checkpoint's embedded predictor for text requests. Image
 requests use ordinary decoding.
 
+For opt-in DFlash2 decoding, download the Qwen4 draft and pass its directory to
+`--dflash-path`:
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
+  --local-dir ~/Models/warp-nn/Qwen/Qwen4-35B-A3B-Dflash2
+.venv/bin/python examples/openai_server.py \
+  ~/Models/warp-nn/Qwen/Qwen4-35B-A3B-FP8 \
+  --dflash-path ~/Models/warp-nn/Qwen/Qwen4-35B-A3B-Dflash2
+```
+
+DFlash2 uses a row-consistent projection schedule for both ordinary decode and
+verification. Its speed depends on how many draft tokens the target accepts.
+
 ## Browser chat
 
 Open the printed browser URL on this PC or another PC on the same network. Paste

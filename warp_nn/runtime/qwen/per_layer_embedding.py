@@ -97,6 +97,7 @@ class Qwen4PerLayerEmbedding:
         dilation,
         epsilon,
         cublas=None,
+        stable_rows=False,
     ):
         rows, channels = residual.shape
         if groups < 1 or channels % groups or rows != embeddings.shape[0]:
@@ -135,7 +136,14 @@ class Qwen4PerLayerEmbedding:
         key = Operation("Linear", ["embeddings", "key_proj"], ["key"])
         value = Operation("Linear", ["embeddings", "value_proj"], ["value"])
         for op in (key, value):
-            plan_linear(op, self.tensors, self.shapes, self.device, cublas=cublas)
+            plan_linear(
+                op,
+                self.tensors,
+                self.shapes,
+                self.device,
+                cublas=cublas,
+                stable_rows=stable_rows,
+            )
         if self.shapes["key"] != residual.shape or self.shapes["value"] != (
             rows,
             self.width,

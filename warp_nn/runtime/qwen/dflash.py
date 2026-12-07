@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
 # SPDX-License-Identifier: Apache-2.0
 
-"""Lean DFlash2 draft execution for Qwen 3.8."""
+"""DFlash2 draft execution for Qwen text decoders."""
 
 from __future__ import annotations
 
@@ -662,6 +662,25 @@ class _ProposalPlan(_Plan):
         return self.path
 
 
+def dflash_target_layers(path: Path, layer_count: int) -> tuple[int, ...]:
+    """Read and validate the target taps before allocating decoder plans."""
+    try:
+        config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        layers = tuple(
+            int(layer) for layer in config["dflash_config"]["target_layer_ids"]
+        )
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise ValueError("Invalid DFlash checkpoint configuration") from error
+    if (
+        not layers
+        or len(set(layers)) != len(layers)
+        or min(layers) < 0
+        or max(layers) >= layer_count
+    ):
+        raise ValueError("DFlash target layers are incompatible with Qwen")
+    return layers
+
+
 class DFlash2Draft:
     """DFlash2 backbone sharing Qwen embeddings, LM head, and CUDA stream."""
 
@@ -682,17 +701,21 @@ class DFlash2Draft:
         self.group_size = int(draft["conv_group_size"])
         self.vocabulary = int(config["vocab_size"])
         self.cache_capacity = int(config["sliding_window"]) - 1
-        expected = (5120, 32, 8, 128, 5, 8, 16)
+        expected = (target.hidden_size, 128, 5, 8, 16)
         actual = (
             self.hidden_size,
-            self.query_heads,
-            self.kv_heads,
             self.head_size,
             self.num_layers,
             self.block_size,
             self.group_size,
         )
-        if actual != expected or self.target_layers != target.dflash_target_layers:
+        if (
+            actual != expected
+            or self.target_layers != target.dflash_target_layers
+            or self.query_heads < 1
+            or self.kv_heads < 1
+            or self.query_heads % self.kv_heads
+        ):
             raise ValueError("Unsupported DFlash2 checkpoint geometry")
         checkpoint = (path / "model.safetensors").resolve()
         self.weights = SafeTensorArchive(checkpoint).load(self.device)

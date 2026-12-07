@@ -321,6 +321,7 @@ class QwenMoEPlan:
         normalize=True,
         block_shape=None,
         cublas=None,
+        stable_rows=False,
         scratch=None,
     ):
         self.device = x.device
@@ -335,7 +336,8 @@ class QwenMoEPlan:
             return scratch[key]
 
         self.input_rows = x.reshape((rows, 1, hidden))
-        self.router = LinearPlan(x, weights[prefix + "gate.weight"], cublas=cublas)
+        linear = dict(cublas=cublas, stable_rows=stable_rows)
+        self.router = LinearPlan(x, weights[prefix + "gate.weight"], **linear)
         experts = self.router.output.shape[1]
         self.router_width = max(32, 1 << (experts - 1).bit_length())
         if not 0 < top_k <= experts:
@@ -418,18 +420,18 @@ class QwenMoEPlan:
         self.down_output = buffer("down", (rows, top_k, hidden))
 
         self.shared_gate = LinearPlan(
-            x, weights[prefix + "shared_expert_gate.weight"], cublas=cublas
+            x, weights[prefix + "shared_expert_gate.weight"], **linear
         )
         self.shared_up = LinearPlan(
             x.reshape((rows, 1, hidden)),
             weights[prefix + "shared_expert.gate_up_proj"],
-            cublas=cublas,
+            **linear,
         )
         self.shared_activation = FusedSwiGLUPlan(self.shared_up.output)
         self.shared_down = LinearPlan(
             self.shared_activation.output.reshape((rows, -1)),
             weights[prefix + "shared_expert.down_proj.weight"],
-            cublas=cublas,
+            **linear,
         )
         self.output = buffer("output", x.shape)
 

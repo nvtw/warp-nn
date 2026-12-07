@@ -14,6 +14,7 @@ from warp_nn.runtime._cublas import try_create_cublas
 from warp_nn.runtime.autoregressive import AutoregressiveRunner
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import (
+    _concat_axis_kernel,
     _gather_rows_kernel,
     _overlay_embedding_rows_kernel,
     _set_sequence_end,
@@ -105,6 +106,18 @@ class _Qwen4Plan(QwenDecoderPlan):
         self.shapes = {name: weight.shape for name, weight in self.tensors.items()}
         self.ngram_inputs = {}
         self.layers = []
+        self.dflash_taps = (
+            {layer + 1: tap for tap, layer in enumerate(runner.dflash_target_layers)}
+            if not mtp
+            else {}
+        )
+        self.stable_rows = bool(self.dflash_taps)
+        if self.dflash_taps:
+            self.dflash_hidden = wp.empty(
+                (rows, len(self.dflash_taps) * runner.hidden_size),
+                dtype=self.dtype,
+                device=self.device,
+            )
         self._layer_buffer_pool = {"attention": {}, "residual": {}, "experts": {}}
         config = runner.config
         self.layer_indices = (
@@ -129,7 +142,9 @@ class _Qwen4Plan(QwenDecoderPlan):
                 self.device,
                 cache_only=not output_logits,
             )
-            self.attention_partitions = 32 if rows == 1 else 4
+            self.attention_partitions = (
+                32 if rows == 1 or (all_logits and self.dflash_taps) else 4
+            )
             self.partitioned_attention = {
                 self.attention_partitions: _allocate_partitioned_gqa(
                     runner.query_heads,
@@ -142,9 +157,8 @@ class _Qwen4Plan(QwenDecoderPlan):
                     indexed=True,
                 )
             }
-        common = dict(
-            groups=runner.groups, epsilon=runner.epsilon, cublas=runner.cublas
-        )
+        linear = dict(cublas=runner.cublas, stable_rows=self.stable_rows)
+        common = dict(groups=runner.groups, epsilon=runner.epsilon, **linear)
         mixer_options = dict(common, scratch=self._layer_buffer_pool["residual"])
         for index in self.layer_indices:
             prefix = _MTP_LAYER if mtp else f"{_TEXT}layers.{index}."
@@ -199,7 +213,7 @@ class _Qwen4Plan(QwenDecoderPlan):
                         (runner.cos_cache, runner.sin_cache),
                         runner.rotary_dim,
                         runner.epsilon,
-                        cublas=runner.cublas,
+                        **linear,
                     )
             reuse_operation_outputs(
                 layer,
@@ -224,8 +238,8 @@ class _Qwen4Plan(QwenDecoderPlan):
                 top_k=config["num_experts_per_tok"],
                 normalize=config.get("norm_topk_prob", True),
                 block_shape=runner.block_shape,
-                cublas=runner.cublas,
                 scratch=self._layer_buffer_pool["experts"],
+                **linear,
             )
         self.output_head = None
         if output_logits:
@@ -238,7 +252,7 @@ class _Qwen4Plan(QwenDecoderPlan):
             self.output_head = LinearPlan(
                 self.final_mix.mixed if all_logits else self.final_mix.mixed[-1:],
                 runner.weights["lm_head.weight"],
-                cublas=runner.cublas,
+                **linear,
             )
         if all_logits:
             self.conv_snapshots = {
@@ -327,7 +341,24 @@ class _Qwen4Plan(QwenDecoderPlan):
         for index, layer in zip(self.layer_indices, self.layers, strict=True):
             if "ple" in layer:
                 layer["ple"].execute()
-            layer["attention_mix"].mix()
+            mixed = layer["attention_mix"].mix()
+            tap = self.dflash_taps.get(index)
+            if tap is not None:
+                # The draft reads the next layer's attention input after stream mixing.
+                width = self.runner.hidden_size
+                wp.launch(
+                    _concat_axis_kernel,
+                    dim=mixed.size,
+                    inputs=[
+                        mixed.flatten(),
+                        self.dflash_hidden.flatten(),
+                        width,
+                        self.dflash_hidden.shape[1],
+                        1,
+                        tap * width,
+                    ],
+                    device=self.device,
+                )
             if self.output_head is None:
                 self._execute_full_attention(layer, index, cache_only=True)
                 continue
@@ -387,6 +418,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         rope_scaling=None,
         vision_path=None,
         use_mtp=False,
+        dflash_path=None,
     ):
         self.model_path = Path(path)
         self.vision_path = vision_path
@@ -418,6 +450,17 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         ):
             raise ValueError("Invalid Qwen4 layer types")
         self.use_mtp = bool(use_mtp)
+        self.dflash_target_layers = ()
+        self.dflash = None
+        if dflash_path is not None:
+            if self.use_mtp:
+                raise ValueError("Qwen MTP and DFlash cannot be enabled together")
+            from .dflash import dflash_target_layers
+
+            dflash_path = Path(dflash_path)
+            self.dflash_target_layers = dflash_target_layers(
+                dflash_path, len(layer_types) - 1
+            )
         mtp_config = config.get("mtp", {})
         if self.use_mtp and (
             config.get("mtp_num_hidden_layers") != 1
@@ -555,11 +598,17 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         )
         self._decode_plan = _Qwen4Plan(self, 1)
         self._chunk_plan = _Qwen4Plan(self, self.prefill_chunk_size)
+        self._verification_plans = {}
+        if dflash_path is not None:
+            from .dflash import DFlash2Draft
+
+            if self.dtype != wp.bfloat16:
+                raise ValueError("Qwen4 DFlash requires a BF16 activation checkpoint")
+            self.dflash = DFlash2Draft(self, dflash_path)
         if self.use_mtp:
             self._mtp_index = len(layer_types)
             self._mtp_decode_plan = _Qwen4Plan(self, 1, mtp=True)
             self._mtp_sync_plans = {}
-            self._verification_plans = {}
             self._mtp_carry = wp.empty_like(self._mtp_decode_plan.target_hidden)
             self._mtp_tail = (
                 wp.empty_like(self.sparse_caches[self._mtp_index][1])
@@ -580,11 +629,13 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         super().reset()
         self._recent_tokens = ()
         self._mtp_active = self.use_mtp
+        if self.dflash is not None:
+            self.dflash.reset()
         if self.use_mtp:
             self._mtp_carry.zero_()
 
     def _run(self, plan, graph_key=None, *, start=None):
-        if self.sparse_caches and plan.output_head is not None:
+        if self.sparse_caches and getattr(plan, "output_head", None) is not None:
             group_size = self.config["indexer_compress_ratio"]
             end = (self.sequence_length if start is None else start) + plan.rows
             groups = end // group_size
@@ -613,6 +664,8 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         self._stage_ngram(plan, token_ids)
         logits = self._run(plan)
         self._remember(token_ids)
+        if self.dflash is not None:
+            self.dflash.append_context(plan.dflash_hidden, self.sequence_length)
         return logits
 
     def _remember(self, token_ids):
@@ -637,6 +690,41 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
             )
             plan.restore_prefix(len(token_ids))
         self._remember(token_ids)
+
+    def _verification_plan(self, rows):
+        plan = self._verification_plans.get(rows)
+        if plan is None:
+            self._require_lazy_plan_headroom(rows)
+            plan = self._verification_plans[rows] = _Qwen4Plan(
+                self, rows, all_logits=True
+            )
+            self._record_plan_storage(plan)
+        return plan
+
+    def decode_dflash(self, token_id, *, sample=None):
+        """Propose and verify a block, retaining only the accepted target states."""
+        if self.dflash is None or not self.sequence_length:
+            raise RuntimeError("Qwen4 DFlash requires an initialized draft and prompt")
+        base = self.sequence_length
+        # Short verification keeps the target cost below a full draft block.
+        rows = 4
+        if self.dflash.sequence_length != base:
+            raise RuntimeError(
+                "Qwen4 DFlash and target sequence states are out of sync"
+            )
+        if base + rows > self.cache_capacity or not 0 <= token_id < self.vocab_size:
+            raise ValueError(
+                "Qwen4 DFlash verification exceeds the cache or vocabulary"
+            )
+        plan = self._verification_plan(rows)
+        drafts = self.dflash.propose(int(token_id))[: rows - 1]
+        inputs = [int(token_id), *drafts]
+        logits = self._verify_rows(plan, inputs)
+        accepted, correction = self._verify_drafts(logits, drafts, sample)
+        valid = accepted + 1
+        self._commit_verified_rows(plan, inputs[:valid])
+        self.dflash.append_context(plan.dflash_hidden[:valid], base)
+        return [*drafts[:accepted], correction], accepted
 
     def _mtp_sync_plan(self, rows):
         plan = self._mtp_sync_plans.get(rows)
@@ -681,13 +769,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         if base + rows > self.cache_capacity:
             raise ValueError("Qwen4 KV cache does not have room for verification")
 
-        verifier = self._verification_plans.get(rows)
-        if verifier is None:
-            self._require_lazy_plan_headroom(rows)
-            verifier = self._verification_plans[rows] = _Qwen4Plan(
-                self, rows, all_logits=True
-            )
-            self._record_plan_storage(verifier)
+        verifier = self._verification_plan(rows)
 
         plan = self._mtp_decode_plan
         tail = (
@@ -725,6 +807,10 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         self._remember((token_id,))
         if self._mtp_active:
             self._sync_mtp((token_id,), self._decode_plan.residual)
+        if self.dflash is not None:
+            self.dflash.append_context(
+                self._decode_plan.dflash_hidden, self.sequence_length - 1
+            )
         return logits
 
     def _stage_many(self, token_ids, embeddings=None, positions=(), token_offset=0):
@@ -734,6 +820,10 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         self._remember(token_ids)
         if self._mtp_active:
             self._sync_mtp(token_ids, plan.residual)
+        if self.dflash is not None:
+            self.dflash.append_context(
+                plan.dflash_hidden, self.sequence_length - plan.rows
+            )
         return logits
 
     def _append(self, token_ids, embeddings=None, positions=()):
