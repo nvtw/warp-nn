@@ -102,7 +102,9 @@ class QwenGatedDeltaPlan:
         )
         state = self.runner.recurrent_states[index]
         layer["state_history"] = (
-            wp.empty((self.rows, *state.shape), dtype=state.dtype, device=self.device)
+            wp.empty(
+                (self.rows - 1, *state.shape), dtype=state.dtype, device=self.device
+            )
             if self.all_logits
             else state.reshape((1, *state.shape))
         )

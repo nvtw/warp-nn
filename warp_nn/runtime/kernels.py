@@ -3047,7 +3047,8 @@ def _create_linear_attention_kernel(
     record_history: bool,
 ):
     """Build recurrent linear attention for fixed key and value widths.
-    Value channels are processed in tiles of at most 32."""
+    Value channels are processed in tiles of at most 32. History holds the
+    intermediate states, and present holds the final state."""
     KEY_SIZE = key_size
     VALUE_SIZE = value_size
     VALUE_TILE = min(32, value_size & -value_size)
@@ -3174,11 +3175,12 @@ def _create_linear_attention_kernel(
                     offset=(token_row, value_head * VALUE_SIZE + value_offset),
                 )
                 if wp.static(RECORD_HISTORY):
-                    wp.tile_store(
-                        history[token_row],
-                        state,
-                        offset=(state_offset, value_offset),
-                    )
+                    if token + 1 < sequence_length:
+                        wp.tile_store(
+                            history[batch * (sequence_length - 1) + token],
+                            state,
+                            offset=(state_offset, value_offset),
+                        )
                 continue
             if needs_decay:
                 if decay_per_key:
@@ -3263,9 +3265,12 @@ def _create_linear_attention_kernel(
                 )
 
             if wp.static(RECORD_HISTORY):
-                wp.tile_store(
-                    history[token_row], state, offset=(state_offset, value_offset)
-                )
+                if token + 1 < sequence_length:
+                    wp.tile_store(
+                        history[batch * (sequence_length - 1) + token],
+                        state,
+                        offset=(state_offset, value_offset),
+                    )
 
         wp.tile_store(present, state, offset=(state_offset, value_offset))
 
