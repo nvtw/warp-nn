@@ -138,7 +138,7 @@ def _local_qwen_paths():
     )
 
 
-def main(argv=None, *, qwen_dflash=False):
+def main(argv=None, *, qwen_dflash=False, on_ready=None):
     parser = argparse.ArgumentParser(description=__doc__)
     default_model, default_draft = _local_qwen_paths() if qwen_dflash else (None, None)
     parser.add_argument(
@@ -307,6 +307,8 @@ def main(argv=None, *, qwen_dflash=False):
         flush=True,
     )
     try:
+        if on_ready is not None:
+            on_ready(server)
         server.serve_forever()
     except KeyboardInterrupt:
         pass

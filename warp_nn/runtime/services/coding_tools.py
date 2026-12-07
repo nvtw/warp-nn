@@ -256,6 +256,7 @@ class CodingTools:
         self.open_images = open_images
         self.directory_prompt = directory_prompt
         self.approved_directories = set()
+        self.denied_directories = set()
         self.limits = limits or SandboxLimits()
         self.read_only = tuple(
             str(Path(path).resolve(strict=True)) for path in read_only
@@ -321,7 +322,7 @@ class CodingTools:
                 (self.state_dir / "progress.txt").write_text(summary)
                 return "Progress checkpoint saved."
             if name == "open_image" and self.open_images:
-                return self._open_image(**arguments)
+                return self._open_image(**arguments, cancelled=cancelled)
             if name == "request_directory" and self.directory_prompt is not None:
                 return self._request_directory(**arguments, cancelled=cancelled)
             if name in ("write_file", "edit_file", "set_executable") and any(
@@ -335,7 +336,9 @@ class CodingTools:
                 arguments = dict(arguments)
                 if name in _READ_TOOLS:
                     root, arguments["path"] = self._read_location(
-                        arguments.get("path", ".")
+                        arguments.get("path", "."),
+                        directory=name in ("list_files", "search_files"),
+                        cancelled=cancelled,
                     )
                 if self.shell == "sandbox":
                     if not is_sandbox_available():
@@ -380,7 +383,7 @@ class CodingTools:
         except Exception as error:
             return f"Error: {error}"
 
-    def _read_location(self, path):
+    def _read_location(self, path, *, directory=False, cancelled=None):
         if isinstance(path, str) and Path(path).is_absolute():
             requested = Path(path)
             if ".." in requested.parts:
@@ -388,6 +391,18 @@ class CodingTools:
             for root in self.approved_directories:
                 if requested.is_relative_to(root):
                     return root, requested.relative_to(root).as_posix()
+            if self.directory_prompt is not None:
+                folder = requested if directory else requested.parent
+                root = folder.resolve(strict=True)
+                if not any(
+                    root.is_relative_to(denied) for denied in self.denied_directories
+                ):
+                    self._request_directory(
+                        str(folder), "Read files to answer your request.", cancelled
+                    )
+                if root in self.approved_directories:
+                    return root, requested.relative_to(folder).as_posix()
+                raise ValueError("directory access was not granted")
             raise ValueError(
                 "path is outside the trusted folder; ask with request_directory if available"
             )
@@ -408,17 +423,18 @@ class CodingTools:
         if root in self.approved_directories:
             return f"Read-only access already granted to {root}."
         if not self.directory_prompt(root, reason) or (cancelled and cancelled()):
+            self.denied_directories.add(root)
             return "Directory access was not granted."
         self.approved_directories.add(root)
+        self.denied_directories.discard(root)
         return f"Read-only access granted to {root} for this session. Use its absolute path."
 
-    def _open_image(self, path):
+    def _open_image(self, path, cancelled=None):
         name = path
-        root, path = self._read_location(path)
-        files = workspace_files.WorkspaceFiles(root)
-        files.parts(path)
-        if Path(path).suffix.lower() != ".png":
+        if not isinstance(path, str) or Path(path).suffix.lower() != ".png":
             raise ValueError("open_image requires a PNG file")
+        root, path = self._read_location(path, cancelled=cancelled)
+        files = workspace_files.WorkspaceFiles(root)
         data = files.read_bytes(path)
         decode_png_rgb8(data, path, maximum_pixels=16_777_216)
         directory = self.state_dir / "images"

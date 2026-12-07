@@ -69,9 +69,9 @@ Open the printed browser URL on this PC or another PC on the same network. Paste
 the printed API key into the key field and start chatting. The page is served by
 the inference server itself: no separate web application, dependencies, account,
 CORS setup or browser extension is required. It supports streaming responses,
-collapsible thinking, conversation history, new chat and stop. Text/code is shown
-as plain text rather than executing model-provided HTML. History and keys remain
-in page memory and disappear on reload.
+collapsible thinking, conversation history, new chat and stop. The browser saves
+history locally and keeps the API key in page memory. Model text and code render
+as text. The Qwen4 desktop launcher opens this same page in its own window.
 
 Browser chat is for conversation and code generation. It does not access or edit
 repositories. For file edits and command execution, use a coding client.

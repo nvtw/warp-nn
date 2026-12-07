@@ -152,6 +152,17 @@ def test_directory_approval_grants_session_reads_without_copying(tmp_path):
     assert document.read_text() == "approved content"
     tools.close()
 
+    automatic = CodingTools(
+        root,
+        shell="none",
+        directory_prompt=lambda path, reason: (requests.append((path, reason)) or True),
+    )
+    assert "notes.txt" in automatic.execute("list_files", {"path": str(external)})
+    assert requests[-1][0] == external
+    assert "approved content" in automatic.execute("read_file", {"path": str(document)})
+    assert len(requests) == 3
+    automatic.close()
+
 
 def test_coding_example_requires_explicit_root_and_sandbox(tmp_path, monkeypatch):
     import pytest

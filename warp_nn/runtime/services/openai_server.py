@@ -168,7 +168,7 @@ def _messages(value: object, *, allow_images=False) -> list[dict[str, object]]:
         param = f"messages.{index}.content"
         if (
             allow_images
-            and item["role"] == "user"
+            and item["role"] in ("user", "tool")
             and isinstance(content, list)
             and any(
                 isinstance(part, Mapping) and part.get("type") == "image_url"
@@ -758,6 +758,7 @@ class OpenAIHTTPServer(ThreadingHTTPServer):
         self.backend = backend
         self.api_key = api_key
         self.chat_html = chat_html
+        self.desktop_tools = None
         super().__init__(address, OpenAIRequestHandler)
 
     def server_close(self):
@@ -796,12 +797,22 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
                     ],
                 },
             )
+        elif (
+            urlsplit(self.path).path == "/desktop/tools" and self._server.desktop_tools
+        ):
+            try:
+                self._authorize()
+                self._json(200, {"tools": self._server.desktop_tools.schemas})
+            except APIError as error:
+                self._error(error)
         else:
             self._error(APIError("Not found", status=404))
 
     def do_POST(self):
         try:
-            if urlsplit(self.path).path != "/v1/chat/completions":
+            path = urlsplit(self.path).path
+            desktop = self._server.desktop_tools if path == "/desktop/tools" else None
+            if path != "/v1/chat/completions" and desktop is None:
                 raise APIError("Not found", status=404)
             self._authorize()
             try:
@@ -813,7 +824,9 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(length))
             if not isinstance(request, Mapping):
                 raise APIError("Request body must be a JSON object")
-            if request.get("stream"):
+            if desktop is not None:
+                self._json(200, {"content": desktop.execute(request)})
+            elif request.get("stream"):
                 self._stream(request)
             else:
                 self._json(200, self._server.backend.complete(request))

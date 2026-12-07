@@ -1,39 +1,464 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Warp-NN Chat</title>
 <style>
-:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#151719;color:#e7e9ec}*{box-sizing:border-box}body{margin:0}header{border-bottom:1px solid #34383d;padding:18px 24px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}h1{font-size:19px;margin:0}header span{color:#9ea6b1;font-size:13px}button,input,textarea{font:inherit;border:1px solid #454c55;border-radius:9px;background:#24282d;color:inherit;padding:10px}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}main{max-width:920px;margin:auto;padding:20px 24px 190px}.message{margin:24px 0;padding:20px;border-radius:14px;background:#202429}.user{background:#293540;margin-left:12%}.role{font-size:12px;text-transform:uppercase;letter-spacing:.1em;color:#aab5c2;margin-bottom:10px}.body,details pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:ui-monospace,monospace;line-height:1.6;font-size:14px}details{color:#aab5c2;margin-bottom:12px}details pre{max-height:320px;overflow:auto}footer{position:fixed;bottom:0;width:100%;background:#151719;padding:14px 24px;border-top:1px solid #34383d}form{max-width:872px;margin:auto;display:flex;gap:10px;align-items:end}textarea{resize:vertical;min-height:70px;max-height:240px;flex:1}#status{max-width:872px;margin:8px auto 0;font-size:12px;color:#aab5c2}#key{width:260px}#empty{margin:12vh auto;text-align:center;color:#aab5c2}#empty h2{color:#e7e9ec;font-size:28px}
+:root {
+  color-scheme: dark;
+  font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  --background: #222225; --sidebar: #19191b; --surface: #2c2c30; --raised: #38383d;
+  --line: #414146; --text: #f3f1ed; --muted: #aaa8ae; --accent: #e5dbf6;
+  color: var(--text); background: var(--background);
+}
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template-columns: 230px minmax(0, 1fr); }
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .45; }
+button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+aside { display: flex; flex-direction: column; padding: 20px 14px; background: var(--sidebar); border-right: 1px solid #343438; min-height: 0; }
+.brand { display: flex; gap: 10px; align-items: center; padding: 4px 10px 23px; font-size: 17px; font-weight: 680; letter-spacing: -.025em; }
+.brand svg { color: var(--accent); width: 22px; height: 22px; }
+#clear, .history-item { border: 0; text-align: left; border-radius: 9px; }
+#clear { display: flex; align-items: center; gap: 9px; padding: 10px 12px; background: var(--surface); }
+#clear:hover, .history-item:hover { background: var(--raised); }
+#history { margin-top: 20px; overflow: auto; display: grid; align-content: start; gap: 4px; }
+.history-item { padding: 8px 10px; background: transparent; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.history-item[aria-current="true"] { background: var(--surface); color: var(--text); }
+.workspace { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0,1fr) auto; }
+header { min-height: 57px; display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 10px 24px; border-bottom: 1px solid #343438; }
+#model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
+#key { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 5px 9px; width: min(160px, 35%); font-size: 12px; }
+#scroll, #history, pre { scrollbar-width: thin; scrollbar-color: #55545a transparent; }
+#scroll { overflow-y: auto; }
+#chat { width: min(100%, 780px); margin: auto; padding: 24px 27px; }
+#empty { min-height: 53vh; display: grid; place-content: center; text-align: center; }
+#empty h1 { margin: 0; font-size: clamp(24px, 4vw, 34px); font-weight: 640; letter-spacing: -.045em; }
+.message { margin: 15px 0 27px; overflow-wrap: anywhere; }
+.message.user { margin-left: auto; max-width: 80%; width: fit-content; background: var(--surface); padding: 11px 16px; border-radius: 16px 16px 4px 16px; }
+.message.assistant { padding: 5px 1px; }
+.body { white-space: pre-wrap; line-height: 1.65; }
+.body pre, details pre { white-space: pre-wrap; padding: 12px 14px; border-radius: 9px; background: #18181a; border: 1px solid #343438; overflow: auto; font: 13px/1.6 ui-monospace, monospace; }
+.body p, .body ul, .body ol { margin: .55em 0 .85em; }
+.body h2, .body h3, .body h4 { margin: 1.1em 0 .35em; line-height: 1.25; }
+.body code { padding: 1px 4px; background: #19191b; border-radius: 4px; font-family: ui-monospace, monospace; }
+.body table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }
+.body td, .body th { text-align: left; padding: 7px 9px; border: 1px solid var(--line); }
+.body th { background: var(--surface); }
+details { color: var(--muted); margin-bottom: 12px; font-size: 13px; }
+details summary { cursor: pointer; }
+.attachment { display: block; max-width: min(320px,100%); max-height: 220px; object-fit: contain; border-radius: 8px; margin: 4px 0 9px; }
+footer { padding: 8px 24px 13px; }
+.composer { width: min(100%, 730px); margin: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 18px; }
+.composer:focus-within { border-color: #68676e; }
+.composer.dragging { outline: 2px dashed var(--accent); outline-offset: 4px; }
+textarea { width: 100%; display: block; padding: 14px 15px 6px; background: transparent; border: 0; outline: none !important; min-height: 51px; max-height: 160px; resize: vertical; }
+textarea::placeholder { color: var(--muted); }
+.controls { display: flex; align-items: center; gap: 6px; padding: 7px 10px 9px; }
+.control { display: inline-flex; align-items: center; gap: 6px; background: transparent; border: 0; padding: 7px 9px; border-radius: 8px; color: var(--muted); font-size: 13px; cursor: pointer; }
+.control:hover { color: var(--text); background: var(--raised); }
+.control input { accent-color: var(--accent); }
+#send, #stop { margin-left: auto; border: 0; border-radius: 10px; padding: 6px 10px; min-width: 36px; height: 36px; display: grid; place-items: center; background: var(--accent); color: #211b2a; font-weight: 640; }
+#send[hidden], #stop[hidden] { display: none; }
+#status { width: min(100%, 730px); min-height: 18px; margin: 6px auto 0; color: var(--muted); font-size: 12px; }
+#attachments { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 10px; }
+#attachments button { font-size: 12px; border: 1px solid var(--line); background: var(--background); border-radius: 8px; padding: 4px 7px; }
+@media (max-width: 640px) {
+  body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0,1fr); }
+  aside { flex-direction: row; align-items: center; padding: 8px 12px; border-right: 0; gap: 10px; }
+  .brand { padding: 3px 0; } #clear { white-space: nowrap; }
+  #history { margin: 0; display: flex; min-width: 0; overflow-x: auto; }
+  header, footer { padding-left: 12px; padding-right: 12px; } #chat { padding: 14px; }
+}
 </style>
-<header><h1>Warp-NN Chat</h1><span id="model">Connecting…</span><input id="key" type="password" placeholder="API key printed by the server" aria-label="API key" autocomplete="off"><button id="clear" type="button">New chat</button></header>
-<main id="chat"><div id="empty"><h2>What would you like to work on?</h2><p>Chat with the model running on your server.<br>Use a coding client for repository edits and command execution.</p></div></main>
-<footer><form id="form"><textarea id="prompt" placeholder="Message the model…" aria-label="Message" required></textarea><button id="send">Send</button><button id="stop" type="button" disabled>Stop</button></form><p id="status">Paste the server's API key above. Shift+Enter adds a line.</p></footer>
+</head>
+<body>
+<aside>
+  <div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h3l4 14 3-9 3 9 5-14"/></svg>Warp-NN Chat</div>
+  <button type="button" id="clear"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New chat</button>
+  <nav id="history" aria-label="Conversations"></nav>
+</aside>
+<section class="workspace" aria-label="Chat">
+  <header><span id="model">Connecting…</span><input id="key" type="password" placeholder="API key" aria-label="API key" autocomplete="off"></header>
+  <div id="scroll"><main id="chat" aria-label="Messages"></main></div>
+  <footer>
+    <form id="form" class="composer">
+      <textarea id="prompt" rows="1" placeholder="Message the model…" aria-label="Message"></textarea>
+      <div id="attachments"></div>
+      <div class="controls">
+        <input id="file" type="file" accept="image/png,.png" multiple hidden>
+        <button type="button" class="control" id="attach"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 13l7-7a4 4 0 0 1 6 6l-9 9a3 3 0 0 1-4-4l8-8"/></svg>Attach PNG</button>
+        <label class="control"><input id="think" type="checkbox">Think</label>
+        <button id="send" aria-label="Send"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+        <button id="stop" type="button" hidden>Stop</button>
+      </div>
+    </form>
+    <p id="status" role="status"></p>
+  </footer>
+</section>
 <script>
-'use strict';
-const $=id=>document.getElementById(id);
-let messages=[], model='', controller=null;
-function bubble(role){$('empty')?.remove();const box=document.createElement('section');box.className='message '+role;const title=document.createElement('div');title.className='role';title.textContent=role;const details=document.createElement('details'),summary=document.createElement('summary'),reason=document.createElement('pre'),body=document.createElement('div');summary.textContent='Thinking';details.append(summary,reason);details.hidden=true;body.className='body';box.append(title,details,body);$('chat').append(box);return {body,details,reason,box};}
-async function loadModel(){const response=await fetch('/v1/models');if(!response.ok)throw Error('Cannot discover model');model=(await response.json()).data[0].id;$('model').textContent=model;}
-loadModel().catch(error=>{$('status').textContent=error.message;});
-$('clear').onclick=()=>{if(controller)return;messages=[];$('chat').replaceChildren();$('status').textContent='New chat.';};
-$('stop').onclick=()=>controller?.abort();
-$('prompt').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();if(!controller)$('form').requestSubmit();}});
-$('form').onsubmit=async event=>{
- event.preventDefault();const text=$('prompt').value.trim();if(!text||controller)return;
- if(!model){$('status').textContent='Model is not ready; reload this page.';return;}
- const before=messages.length;bubble('user').body.textContent=text;messages.push({role:'user',content:text});$('prompt').value='';const answer=bubble('assistant');let content='',reasoning='',finished=false;
- controller=new AbortController();$('send').disabled=true;$('clear').disabled=true;$('stop').disabled=false;$('status').textContent='Generating… The first request may compile kernels.';
- try{
-  const response=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+$('key').value},body:JSON.stringify({model,messages,stream:true}),signal:controller.signal});
-  if(!response.ok){const error=await response.json();throw Error(error.error?.message||response.statusText);}
-  const reader=response.body.getReader(),decoder=new TextDecoder();let pending='';
-  function consume(frame){for(const line of frame.split('\n')){if(!line.startsWith('data:'))continue;const value=line.slice(5).trim();if(value==='[DONE]'){finished=true;continue;}const data=JSON.parse(value);const choice=data.choices?.[0];if(!choice)continue;content+=choice.delta?.content||'';reasoning+=choice.delta?.reasoning_content||'';answer.body.textContent=content;answer.reason.textContent=reasoning;answer.details.hidden=!reasoning;if(choice.finish_reason)$('status').textContent=choice.finish_reason==='length'?'Response limit reached. Start a new chat or request a shorter response.':'Ready.';}}
-  while(true){const {value,done}=await reader.read();pending+=decoder.decode(value,{stream:!done});let boundary;while((boundary=pending.indexOf('\n\n'))>=0){consume(pending.slice(0,boundary));pending=pending.slice(boundary+2);}window.scrollTo(0,document.body.scrollHeight);if(done)break;}
-  if(!finished)throw Error('Connection ended before completion.');
-  messages.push({role:'assistant',content,...(reasoning?{reasoning_content:reasoning}:{})});
- }catch(error){messages.splice(before);$('status').textContent=error.name==='AbortError'?'Stopped; this exchange was not added to context.':error.message;if(!content)answer.body.textContent=error.name==='AbortError'?'Stopped.':'Request failed. Check the API key and server console.';}
- finally{controller=null;$('send').disabled=false;$('clear').disabled=false;$('stop').disabled=true;$('prompt').focus();}
+"use strict";
+const $ = id => document.getElementById(id);
+const storageKey = "warp-nn-chat-v1";
+let histories = [], current = null, model = "", controller = null, attachments = [];
+let desktopTools = [];
+const suppliedKey = new URLSearchParams(location.hash.slice(1)).get("key");
+let sessionKey = suppliedKey;
+try {
+  if (suppliedKey) sessionStorage.setItem("warp-nn-desktop-key", suppliedKey);
+  else sessionKey = sessionStorage.getItem("warp-nn-desktop-key");
+} catch {}
+if (sessionKey) {
+  $("key").value = sessionKey;
+  $("key").hidden = true;
+  history.replaceState(null, "", location.pathname + location.search);
+}
+function authHeaders() {
+  const key = sessionKey || $("key").value;
+  return key ? {Authorization: "Bearer " + key} : {};
+}
+
+try { histories = JSON.parse(localStorage.getItem(storageKey) || "[]"); }
+catch { histories = []; }
+if (!Array.isArray(histories)) histories = [];
+function persist() {
+  try { localStorage.setItem(storageKey, JSON.stringify(histories)); }
+  catch { $("status").textContent = "Browser storage is full. This conversation is available in this window."; }
+}
+function inline(target, text) {
+  for (const part of text.split(/(\*\*[^*\n]+\*\*|\x60[^\x60\n]+\x60)/g)) {
+    if (!part) continue;
+    const tag = part.startsWith("**") ? "strong" : part.charCodeAt(0) === 96 ? "code" : "";
+    if (!tag) { target.append(document.createTextNode(part)); continue; }
+    const node = document.createElement(tag);
+    node.textContent = tag === "strong" ? part.slice(2, -2) : part.slice(1, -1);
+    target.append(node);
+  }
+}
+function renderText(target, text) {
+  const output = document.createDocumentFragment();
+  const lines = text.split("\n");
+  const cells = line => line.trim().replace(/^\||\|$/g, "").split("|").map(value => value.trim());
+  let list = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const bullet = line.match(/^\s*(?:([-*+])|(\d+)\.)\s+(.*)$/);
+    if (bullet) {
+      const tag = bullet[2] ? "ol" : "ul";
+      if (list?.localName !== tag) {
+        list = document.createElement(tag);
+        if (bullet[2]) list.start = Number(bullet[2]);
+        output.append(list);
+      }
+      const row = document.createElement("li");
+      inline(row, bullet[3]);
+      list.append(row);
+      continue;
+    }
+    if (!line.trim() && /^\s*(?:[-*+]|\d+\.)\s/.test(lines[i + 1] || "")) continue;
+    list = null;
+    if (/^\s{0,3}```/.test(line)) {
+      const pre = document.createElement("pre");
+      const code = [];
+      while (++i < lines.length && !/^\s{0,3}```/.test(lines[i])) code.push(lines[i]);
+      pre.textContent = code.join("\n");
+      output.append(pre);
+    } else if (line.includes("|") && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1] || "")) {
+      const table = document.createElement("table");
+      const row = (source, kind) => {
+        const tr = table.insertRow();
+        for (const cell of cells(source)) {
+          const entry = document.createElement(kind);
+          inline(entry, cell);
+          tr.append(entry);
+        }
+      };
+      row(line, "th");
+      i++;
+      while (lines[i + 1]?.includes("|")) row(lines[++i], "td");
+      output.append(table);
+    } else if (line.trim()) {
+      const heading = line.match(/^(#{1,6})\s+(.+)$/);
+      const node = document.createElement(heading ? "h" + Math.min(4, heading[1].length + 1) : "p");
+      inline(node, heading ? heading[2] : line);
+      output.append(node);
+    }
+  }
+  target.replaceChildren(output);
+}
+function messageView(role, content = "", reasoning = "") {
+  $("empty")?.remove();
+  const element = document.createElement("article");
+  element.className = "message " + role;
+  element.setAttribute("aria-label", role === "user" ? "You" : model || "Assistant");
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  const thought = document.createElement("pre");
+  const text = document.createElement("div");
+  text.className = "body";
+  summary.textContent = "Reasoning";
+  details.append(summary, thought);
+  details.hidden = !reasoning;
+  thought.textContent = reasoning;
+  const parts = Array.isArray(content) ? content : [{type: "text", text: content}];
+  for (const part of parts) {
+    if (part.type !== "image_url" || !part.image_url?.url?.startsWith("data:image/png;base64,")) continue;
+    const image = document.createElement("img");
+    image.className = "attachment";
+    image.alt = part.name || "Attached image";
+    image.src = part.image_url.url;
+    element.append(image);
+  }
+  const plain = parts.filter(part => part.type === "text").map(part => part.text).join("\n");
+  if (role === "user") text.textContent = plain;
+  else renderText(text, plain);
+  element.append(details, text);
+  $("chat").append(element);
+  return {text, details, thought};
+}
+function scrollToEnd() { $("scroll").scrollTop = $("scroll").scrollHeight; }
+function render() {
+  $("chat").replaceChildren();
+  const messages = current?.messages || [];
+  if (!messages.length) {
+    const empty = document.createElement("div");
+    const heading = document.createElement("h1");
+    empty.id = "empty";
+    heading.textContent = "What would you like to work on?";
+    empty.append(heading);
+    $("chat").append(empty);
+  }
+  for (const message of messages) {
+    if (message.role !== "tool" && (message.content || !message.tool_calls))
+      messageView(message.role, message.content, message.reasoning_content);
+  }
+  $("history").replaceChildren();
+  for (const entry of histories) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "history-item";
+    button.textContent = entry.title;
+    button.title = entry.title;
+    button.disabled = !!controller;
+    button.setAttribute("aria-current", entry === current);
+    button.onclick = () => { current = entry; render(); };
+    $("history").append(button);
+  }
+  scrollToEnd();
+}
+function renderAttachments() {
+  $("attachments").replaceChildren();
+  attachments.forEach((item, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = item.name + " ×";
+    button.setAttribute("aria-label", "Remove " + item.name);
+    button.onclick = () => { attachments.splice(index, 1); renderAttachments(); };
+    $("attachments").append(button);
+  });
+}
+$("attach").onclick = () => $("file").click();
+async function attachFiles(files) {
+  if (controller) return;
+  for (const file of files) {
+    if (attachments.length === 4 || file.size > 4 * 1024 * 1024) {
+      $("status").textContent = "Attach up to four PNGs, each at most 4 MiB.";
+      break;
+    }
+    try {
+      const url = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      if (!url.startsWith("data:image/png;base64,")) throw Error("Choose a PNG image.");
+      attachments.push({type: "image_url", image_url: {url}, name: file.name});
+    } catch (error) { $("status").textContent = error.message || "Unable to attach image."; }
+  }
+  renderAttachments();
+}
+$("file").onchange = () => {
+  attachFiles([...$("file").files]);
+  $("file").value = "";
 };
+$("form").ondragover = event => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  $("form").classList.add("dragging");
+};
+$("form").ondragleave = event => {
+  if (!$("form").contains(event.relatedTarget)) $("form").classList.remove("dragging");
+};
+$("form").ondrop = event => {
+  if (!event.dataTransfer.files.length) return;
+  event.preventDefault();
+  $("form").classList.remove("dragging");
+  attachFiles([...event.dataTransfer.files]);
+};
+function busy(value) {
+  $("send").hidden = value;
+  $("stop").hidden = !value;
+  $("clear").disabled = value;
+  $("attach").disabled = value;
+  $("history").querySelectorAll("button").forEach(button => { button.disabled = value; });
+}
+$("clear").onclick = () => {
+  current = null;
+  attachments = [];
+  $("prompt").value = "";
+  $("status").textContent = "";
+  renderAttachments();
+  render();
+  $("prompt").focus();
+};
+$("stop").onclick = () => controller?.abort();
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") controller?.abort();
+});
+$("prompt").addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("form").requestSubmit();
+  }
+});
+async function modelReply(messages, answer, signal) {
+  const response = await fetch("/v1/chat/completions", {
+    method: "POST", headers: {"Content-Type": "application/json", ...authHeaders()}, signal,
+    body: JSON.stringify({
+      model, messages, stream: true, enable_thinking: $("think").checked,
+      ...(desktopTools.length ? {tools: desktopTools} : {})
+    })
+  });
+  if (!response.ok) {
+    const error = await response.json();
+    throw Error(error.error?.message || response.statusText);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "", content = "", reasoning = "", done = false;
+  const calls = [];
+  while (true) {
+    const chunk = await reader.read();
+    pending += decoder.decode(chunk.value, {stream: !chunk.done});
+    let boundary;
+    while ((boundary = pending.indexOf("\n")) >= 0) {
+      const line = pending.slice(0, boundary).trimEnd();
+      pending = pending.slice(boundary + 1);
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") { done = true; continue; }
+      const event = JSON.parse(payload);
+      if (event.error) throw Error(event.error.message || "Request failed.");
+      const delta = event.choices?.[0]?.delta;
+      content += delta?.content || "";
+      reasoning += delta?.reasoning_content || "";
+      for (const call of delta?.tool_calls || []) {
+        const item = calls[call.index] ||= {type: "function", function: {name: "", arguments: ""}};
+        if (call.id) item.id = call.id;
+        item.function.name += call.function?.name || "";
+        item.function.arguments += call.function?.arguments || "";
+      }
+    }
+    renderText(answer.text, content);
+    answer.thought.textContent = reasoning;
+    answer.details.hidden = !reasoning;
+    $("status").textContent = content ? "Responding…" : reasoning ? "Thinking…" : "Preparing prompt…";
+    scrollToEnd();
+    if (chunk.done) break;
+  }
+  if (!done) throw Error("Connection ended before the response completed.");
+  return {
+    role: "assistant", content: content || null,
+    ...(reasoning ? {reasoning_content: reasoning} : {}),
+    ...(calls.length ? {tool_calls: calls} : {})
+  };
+}
+async function runTool(call, signal) {
+  const {name, arguments: raw} = call.function;
+  $("status").textContent = name === "request_directory" ? "Waiting for folder approval…" : "Reading files…";
+  const response = await fetch("/desktop/tools", {
+    method: "POST", headers: {"Content-Type": "application/json", ...authHeaders()}, signal,
+    body: JSON.stringify({name, arguments: JSON.parse(raw)})
+  });
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error?.message || "Tool request failed.");
+  return {role: "tool", tool_call_id: call.id, content: result.content};
+}
+$("form").onsubmit = async event => {
+  event.preventDefault();
+  const prompt = $("prompt").value.trim();
+  if ((!prompt && !attachments.length) || controller) return;
+  if (!model) { $("status").textContent = "Waiting for a model connection."; return; }
+  const queued = attachments;
+  const fresh = !current;
+  if (fresh) current = {title: (prompt || queued[0].name).slice(0, 90), messages: []};
+  const user = {role: "user", content: queued.length ? [...queued, {type: "text", text: prompt}] : prompt};
+  messageView(user.role, user.content);
+  let answer = messageView("assistant");
+  $("prompt").value = "";
+  attachments = [];
+  renderAttachments();
+  controller = new AbortController();
+  busy(true);
+  $("status").textContent = "Preparing prompt…";
+  scrollToEnd();
+  try {
+    const system = {role: "system", content: desktopTools.length
+      ? "You are running locally in Warp-NN. When asked to read an external folder, call request_directory with the exact path to show the user a permission dialog. Ask through that tool automatically. After approval use list_files, read_file, or open_image as appropriate. On denial, report it and stop trying to access that folder."
+      : "You are an assistant running in Warp-NN. Do not describe yourself as a cloud service."};
+    const messages = [system, ...current.messages, user].map(message => ({
+      ...message, content: Array.isArray(message.content) ? message.content.map(({name, ...part}) => part) : message.content
+    }));
+    const steps = [];
+    for (let round = 0; round < 12; round++) {
+      const reply = await modelReply([...messages, ...steps], answer, controller.signal);
+      steps.push(reply);
+      if (!reply.tool_calls?.length) break;
+      if (round === 11) throw Error("Tool call limit reached.");
+      for (const call of reply.tool_calls) steps.push(await runTool(call, controller.signal));
+      if (reply.content) answer = messageView("assistant");
+    }
+    current.messages.push(user, ...steps);
+    if (fresh) histories.unshift(current);
+    $("status").textContent = "";
+    persist();
+  } catch (error) {
+    if (fresh) current = null;
+    $("prompt").value = prompt;
+    attachments = queued;
+    renderAttachments();
+    $("status").textContent = error.name === "AbortError" ? "Stopped." : error.message;
+  } finally {
+    controller = null;
+    busy(false);
+    render();
+    $("prompt").focus();
+  }
+};
+render();
+const toolsReady = sessionKey
+  ? fetch("/desktop/tools", {headers: authHeaders()}).then(response =>
+    response.ok ? response.json() : null
+  ).then(data => {
+    if (data?.tools) desktopTools = data.tools;
+  }).catch(() => {})
+  : Promise.resolve();
+Promise.all([toolsReady, fetch("/v1/models").then(response => {
+  if (!response.ok) throw Error("Could not connect to the model.");
+  return response.json();
+})]).then(([, data]) => {
+  model = data.data?.[0]?.id || "";
+  if (!model) throw Error("The server returned no model.");
+  $("model").textContent = model;
+  $("prompt").focus();
+}).catch(error => {
+  $("model").textContent = "Disconnected";
+  $("status").textContent = error.message;
+});
 </script>
+</body>
 </html>
