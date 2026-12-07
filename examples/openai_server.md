@@ -54,8 +54,8 @@ hf download Qwen/Qwen4-35B-A3B-FP8 \
 The server defaults to a 32,768-token context and serves one sequence at a time.
 Qwen4 supports streaming, tool calls, and image input. For image input through
 Chat Completions, send a user content part of type `image_url` with
-`image_url.url` set to a `data:image/png;base64,...` URL. Text-only conversations
-reuse cached prompts across turns.
+`image_url.url` set to a `data:image/png;base64,...` URL. Text follow-ups can
+reuse the cached prompt, including images present in the same chat history.
 
 For local image chat, run `examples/qwen_chat.py` with the same checkpoint and
 `--multimodal`. Use `/image PATH QUESTION` to ask about an image.

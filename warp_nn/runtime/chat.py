@@ -228,7 +228,7 @@ class ChatEncodingCache:
                 return self.encode_continuation(
                     messages[: assistant + 1], messages[assistant + 1 :], **kwargs
                 )
-            return self._save_token_chat(
+            return self.remember_tokens(
                 messages, kwargs, self.tokenizer.encode_chat(messages, **kwargs)
             )
         if not self._incremental:
@@ -244,12 +244,34 @@ class ChatEncodingCache:
         self._token_ids = list(token_ids)
         return list(token_ids)
 
-    def _save_token_chat(self, messages, options, token_ids):
+    def remember_tokens(self, messages, options, token_ids):
+        """Record a prompt rendered by an external processor."""
         self._messages = deepcopy(list(messages))
         self._encoding_options = deepcopy(options)
         self._token_ids = list(token_ids)
         self._raw_completion.clear()
         return list(token_ids)
+
+    def try_token_continuation(self, prefix, suffix, **kwargs):
+        """Reuse exact completion IDs when the tokenizer supports this suffix."""
+        if (
+            self._encode_suffix is not None
+            and prefix
+            and suffix
+            and self._raw_completion
+            and self._raw_completion[-1] == self.tokenizer.eos_token_id
+            and kwargs == self._encoding_options
+            and list(prefix[:-1]) == self._messages
+            and prefix[-1].get("role") == "assistant"
+        ):
+            tail = self._encode_suffix(prefix[-1], suffix, **kwargs)
+            if tail is not None:
+                return self.remember_tokens(
+                    [*prefix, *suffix],
+                    kwargs,
+                    [*self._token_ids, *self._raw_completion, *tail],
+                )
+        return None
 
     def encode_continuation(
         self,
@@ -259,24 +281,12 @@ class ChatEncodingCache:
     ) -> list[int]:
         """Append a verified chat suffix after exact generated token IDs."""
         if self._encode_suffix is not None:
-            messages = [*prefix, *suffix]
-            if (
-                prefix
-                and suffix
-                and self._raw_completion
-                and self._raw_completion[-1] == self.tokenizer.eos_token_id
-                and kwargs == self._encoding_options
-                and list(prefix[:-1]) == self._messages
-                and prefix[-1].get("role") == "assistant"
-            ):
-                tail = self._encode_suffix(prefix[-1], suffix, **kwargs)
-                if tail is not None:
-                    return self._save_token_chat(
-                        messages,
-                        kwargs,
-                        [*self._token_ids, *self._raw_completion, *tail],
-                    )
-            return self.encode_chat(messages, **kwargs)
+            result = self.try_token_continuation(prefix, suffix, **kwargs)
+            return (
+                result
+                if result is not None
+                else self.encode_chat([*prefix, *suffix], **kwargs)
+            )
         if not self._incremental or not self._rendered:
             return self.encode_chat([*prefix, *suffix], **kwargs)
         prefix_rendered = self.tokenizer.format_chat(

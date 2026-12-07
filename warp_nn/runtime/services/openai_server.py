@@ -121,15 +121,33 @@ def _image_content(content, param):
             prefix = "data:image/png;base64,"
             if not isinstance(url, str) or not url.startswith(prefix):
                 raise APIError("image_url must contain a PNG data URL", param=param)
-            try:
-                data = base64.b64decode(url[len(prefix) :], validate=True)
-                pixels = decode_png_rgb8(data, maximum_pixels=16_777_216)
-            except (ValueError, struct.error, zlib.error) as error:
-                raise APIError("Invalid PNG image", param=param) from error
-            parts.append({"type": "image", "image": pixels})
+            parts.append({"type": "image_url", "image_url": url})
         else:
             parts.append({"type": "text", "text": _text_content([part], param)})
     return parts
+
+
+def _decode_images(messages):
+    for index, message in enumerate(messages):
+        content = message["content"]
+        if not isinstance(content, list):
+            yield message
+            continue
+        parts = []
+        for part in content:
+            if part["type"] == "text":
+                parts.append(part)
+                continue
+            try:
+                encoded = part["image_url"].split(",", 1)[1]
+                data = base64.b64decode(encoded, validate=True)
+                pixels = decode_png_rgb8(data, maximum_pixels=16_777_216)
+            except (ValueError, struct.error, zlib.error) as error:
+                raise APIError(
+                    "Invalid PNG image", param=f"messages.{index}.content"
+                ) from error
+            parts.append({"type": "image", "image": pixels})
+        yield {**message, "content": parts}
 
 
 def _messages(value: object, *, allow_images=False) -> list[dict[str, object]]:
@@ -228,6 +246,7 @@ class ChatCompletions:
         self.lock = threading.Lock()
         self._chat_encoder = ChatEncodingCache(tokenizer)
         self._cached_ids: list[int] = []
+        self._cached_has_images = False
         self._cache_serial = 0
         self._continuation = None
         if max_batch_size not in (1, 2, 4, 8):
@@ -309,6 +328,9 @@ class ChatCompletions:
             request.get("messages"), allow_images=self.multimodal_processor is not None
         )
         has_images = any(isinstance(message["content"], list) for message in messages)
+        cacheable = not has_images or callable(
+            getattr(self.tokenizer, "encode_chat_suffix", None)
+        )
         tools = request.get("tools")
         if tools is not None and not isinstance(tools, list):
             raise APIError("tools must be an array", param="tools")
@@ -442,13 +464,21 @@ class ChatCompletions:
             )
             continuation = self._continuation
             self._continuation = None
+            cached_prefix = (
+                self._cached_ids if self._cached_has_images == has_images else []
+            )
+
+            def can_append(ids):
+                return (
+                    cached_prefix
+                    and len(cached_prefix) < len(ids)
+                    and ids[: len(cached_prefix)] == cached_prefix
+                    and hasattr(self.runner, "append")
+                )
+
             canonical_prefix = None
             suffix = None
-            if (
-                not has_images
-                and continuation is not None
-                and controls == continuation[2]
-            ):
+            if continuation is not None and controls == continuation[2]:
                 prior_messages, assistant = continuation[:2]
                 assistant_index = len(prior_messages)
                 if (
@@ -468,10 +498,26 @@ class ChatCompletions:
                 }
                 multimodal_prompt = None
                 if has_images:
-                    multimodal_prompt = self.multimodal_processor.encode_chat(
-                        messages, **encoding_kwargs
-                    )
-                    prompt_ids = multimodal_prompt.token_ids
+                    prompt_ids = None
+                    if (
+                        cached_prefix
+                        and canonical_prefix is not None
+                        and not any(
+                            isinstance(message["content"], list) for message in suffix
+                        )
+                    ):
+                        prompt_ids = self._chat_encoder.try_token_continuation(
+                            canonical_prefix, suffix, **encoding_kwargs
+                        )
+                    if prompt_ids is None or not can_append(prompt_ids):
+                        multimodal_prompt = self.multimodal_processor.encode_chat(
+                            list(_decode_images(messages)), **encoding_kwargs
+                        )
+                        prompt_ids = list(multimodal_prompt.token_ids)
+                        if cacheable:
+                            self._chat_encoder.remember_tokens(
+                                messages, encoding_kwargs, prompt_ids
+                            )
                 elif canonical_prefix is not None:
                     prompt_ids = self._chat_encoder.encode_continuation(
                         canonical_prefix, suffix, **encoding_kwargs
@@ -490,16 +536,10 @@ class ChatCompletions:
                     param="messages",
                 )
             request_max_tokens = min(max_tokens, available)
-            cached_prefix = self._cached_ids
             self._cached_ids = []
             if multimodal_prompt is not None:
                 logits = self.runner.prefill_multimodal(multimodal_prompt)
-            elif (
-                cached_prefix
-                and len(cached_prefix) < len(prompt_ids)
-                and prompt_ids[: len(cached_prefix)] == cached_prefix
-                and hasattr(self.runner, "append")
-            ):
+            elif can_append(prompt_ids):
                 logits = self.runner.append(prompt_ids[len(cached_prefix) :])
             else:
                 logits = self.runner.prefill(prompt_ids)
@@ -542,10 +582,11 @@ class ChatCompletions:
             )
             self._cached_ids = (
                 []
-                if generation.pending or has_images
+                if generation.pending or not cacheable
                 else [*prompt_ids, *cached_completion]
             )
-            if not has_images:
+            self._cached_has_images = has_images
+            if cacheable:
                 self._chat_encoder.extend_raw(generated)
         tail = decoder.decode(b"", final=True)
         if stream_filter:
@@ -594,7 +635,7 @@ class ChatCompletions:
                 }
                 for call in tool_calls
             ]
-        if not has_images and generated and is_eos_token(self.tokenizer, generated[-1]):
+        if cacheable and generated and is_eos_token(self.tokenizer, generated[-1]):
             with self.lock:
                 if self._cache_serial == cache_serial:
                     self._continuation = (

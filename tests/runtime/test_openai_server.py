@@ -1,12 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import json
 import threading
 import time
+from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
+import numpy as np
+
 from warp_nn.runtime import ChatCompletions, OpenAIHTTPServer, parse_qwen_tool_calls
+from warp_nn.runtime.formats.image import write_png_rgb8
 
 
 class _Tokenizer:
@@ -223,6 +228,52 @@ def test_chat_completions_preserves_hidden_generated_prefix():
     completions.complete(_chat([*first, changed, {"role": "user", "content": "z"}]))
     assert tokenizer.full_calls == 2
     assert runner.calls[-1][0] == "prefill"
+
+
+def test_chat_completions_reuses_only_identical_image_history(tmp_path):
+    class ImageTokenizer(_Tokenizer):
+        def encode_chat_suffix(self, assistant, suffix, **kwargs):
+            return [7]
+
+    class ImageProcessor:
+        def __init__(self):
+            self.colors = []
+
+        def encode_chat(self, messages, **kwargs):
+            self.colors.append(tuple(messages[0]["content"][0]["image"][0, 0]))
+            return SimpleNamespace(token_ids=(9,))
+
+    runner = _CachingRunner()
+    runner.prefill_multimodal = lambda prompt: runner.prefill(prompt.token_ids)
+    processor = ImageProcessor()
+    completions = ChatCompletions(
+        "warp-qwen",
+        runner,
+        ImageTokenizer("A"),
+        max_new_tokens=2,
+        multimodal_processor=processor,
+    )
+
+    def image(rgb):
+        path = tmp_path / "input.png"
+        write_png_rgb8(path, np.asarray([[rgb]], dtype=np.uint8))
+        url = "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()
+        return {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": url}}],
+        }
+
+    red = image((255, 0, 0))
+    blue = image((0, 0, 255))
+    question = {"role": "user", "content": "Answer again."}
+    answer = completions.complete(_chat([red]))["choices"][0]["message"]
+    second = completions.complete(_chat([red, answer, question]))["choices"][0][
+        "message"
+    ]
+    completions.complete(_chat([blue, answer, question, second, question]))
+
+    assert runner.calls == [("prefill", [9]), ("append", [0, 7]), ("prefill", [9])]
+    assert processor.colors == [(255, 0, 0), (0, 0, 255)]
 
 
 def test_chat_completions_serializes_incremental_encoder_with_runner():
