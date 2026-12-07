@@ -612,3 +612,28 @@ class AutoregressiveRunner:
             host_values.numpy()[:top_k].copy(),
             host_tokens.numpy()[:top_k].copy() + token_start,
         )
+
+    def _read_last_logits(self, logits):
+        """Stage the final vocabulary row for immediate host sampling."""
+        if (
+            not isinstance(logits, wp.array)
+            or not logits.device.is_cuda
+            or logits.ndim != 3
+            or not logits.size
+        ):
+            return logits
+        last = logits[logits.shape[0] - 1, logits.shape[1] - 1]
+        if not last.is_contiguous:
+            return last
+        state = getattr(self, "_host_logits", None)
+        if (
+            state is None
+            or state[0].shape != last.shape
+            or state[0].dtype != last.dtype
+        ):
+            host = wp.empty(last.shape, dtype=last.dtype, device="cpu", pinned=True)
+            state = self._host_logits = (host, host.numpy())
+        host, values = state
+        wp.copy(host, last)
+        wp.synchronize_stream(logits.device)
+        return values

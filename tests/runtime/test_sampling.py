@@ -93,3 +93,27 @@ def test_vocabulary_top_k_keeps_rows_and_ties_separate(top_k):
     np.testing.assert_array_equal(
         values.numpy(), np.take_along_axis(source[:, -1], expected, axis=1)
     )
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA unavailable")
+def test_pinned_sampling_matches_host_sampling_and_reuses_buffer():
+    runner = AutoregressiveRunner()
+    source = np.random.default_rng(19).normal(size=(2, 3, 256)).astype(np.float32)
+    logits = wp.array(source, dtype=wp.float16, device="cuda")
+    options = dict(
+        temperature=0.7,
+        top_k=20,
+        top_p=0.8,
+        presence_penalty=1.5,
+        previous_tokens=[1, 1, 3, 77],
+    )
+    buffer = None
+    for seed, array in enumerate((logits, logits[:1])):
+        expected = sample_token(array, rng=np.random.default_rng(seed), **options)
+        actual = sample_runner_token(
+            runner, array, rng=np.random.default_rng(seed), **options
+        )
+        assert actual == expected
+        if buffer is None:
+            buffer = runner._host_logits
+        assert runner._host_logits is buffer

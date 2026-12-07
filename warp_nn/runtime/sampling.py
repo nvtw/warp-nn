@@ -95,6 +95,9 @@ def sample_runner_token(
             top_p,
             rng or np.random.default_rng(),
         )
+    read_last_logits = getattr(runner, "_read_last_logits", None)
+    if callable(read_last_logits):
+        logits = read_last_logits(logits)
     return sample_token(
         logits,
         temperature=temperature,
