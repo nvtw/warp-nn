@@ -13,13 +13,16 @@ import numpy as np
 
 
 def _paeth(left: int, above: int, upper_left: int) -> int:
-    estimate = left + above - upper_left
-    distances = (
-        abs(estimate - left),
-        abs(estimate - above),
-        abs(estimate - upper_left),
-    )
-    return (left, above, upper_left)[int(np.argmin(distances))]
+    horizontal = above - upper_left
+    vertical = left - upper_left
+    left_distance = abs(horizontal)
+    above_distance = abs(vertical)
+    diagonal_distance = abs(horizontal + vertical)
+    if left_distance <= above_distance and left_distance <= diagonal_distance:
+        return left
+    if above_distance <= diagonal_distance:
+        return above
+    return upper_left
 
 
 def decode_png_rgb8(data: bytes, label="PNG", *, maximum_pixels=None) -> np.ndarray:
@@ -72,28 +75,47 @@ def decode_png_rgb8(data: bytes, label="PNG", *, maximum_pixels=None) -> np.ndar
         raise ValueError(f"PNG '{label}' has an unexpected data size")
     rows = np.empty((height, stride), dtype=np.uint8)
     cursor = 0
-    previous = np.zeros(stride, dtype=np.uint8)
+    previous = bytes(stride)
     for row in range(height):
         filter_type = raw[cursor]
-        scan = np.frombuffer(
-            raw, dtype=np.uint8, count=stride, offset=cursor + 1
-        ).copy()
+        scan = raw[cursor + 1 : cursor + 1 + stride]
         cursor += stride + 1
-        for index in range(stride):
-            left = int(scan[index - channels]) if index >= channels else 0
-            above = int(previous[index])
-            upper = int(previous[index - channels]) if index >= channels else 0
-            if filter_type == 1:
-                scan[index] = (int(scan[index]) + left) & 255
-            elif filter_type == 2:
-                scan[index] = (int(scan[index]) + above) & 255
-            elif filter_type == 3:
-                scan[index] = (int(scan[index]) + ((left + above) // 2)) & 255
-            elif filter_type == 4:
-                scan[index] = (int(scan[index]) + _paeth(left, above, upper)) & 255
-            elif filter_type != 0:
-                raise ValueError(f"PNG '{label}' uses invalid filter {filter_type}")
-        rows[row] = scan
+        if filter_type == 1:
+            scan = (
+                np.frombuffer(scan, dtype=np.uint8)
+                .reshape(-1, channels)
+                .cumsum(axis=0, dtype=np.uint8)
+                .tobytes()
+            )
+        elif filter_type == 2:
+            scan = (
+                np.frombuffer(scan, dtype=np.uint8)
+                + np.frombuffer(previous, dtype=np.uint8)
+            ).tobytes()
+        elif filter_type == 3:
+            scan = bytearray(scan)
+            for index in range(channels):
+                scan[index] = (scan[index] + previous[index] // 2) & 255
+            for index in range(channels, stride):
+                scan[index] = (
+                    scan[index] + (scan[index - channels] + previous[index]) // 2
+                ) & 255
+        elif filter_type == 4:
+            scan = bytearray(scan)
+            for index in range(channels):
+                scan[index] = (scan[index] + previous[index]) & 255
+            for index in range(channels, stride):
+                scan[index] = (
+                    scan[index]
+                    + _paeth(
+                        scan[index - channels],
+                        previous[index],
+                        previous[index - channels],
+                    )
+                ) & 255
+        elif filter_type != 0:
+            raise ValueError(f"PNG '{label}' uses invalid filter {filter_type}")
+        rows[row] = np.frombuffer(scan, dtype=np.uint8)
         previous = scan
     pixels = rows.reshape(height, width, channels)
     if color == 3:

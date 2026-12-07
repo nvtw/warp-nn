@@ -21,7 +21,9 @@ path. Set those options inside WSL when needed.
 Desktop Chat opens Chrome, Edge, or Chromium in app mode when available. It
 otherwise uses your default browser. To open the chat page of a running Warp-NN
 server, run `python examples/qwen_gui.py --url http://127.0.0.1:8000`.
-The shared interface supports dropping PNGs onto the composer and basic Markdown.
+The shared interface supports dropping PNG, JPEG, and WebP images onto the
+composer and renders basic Markdown. Large images are resized to about one
+megapixel before sending to reduce prompt processing time.
 On a Linux desktop with Zenity, local Desktop Chat can request read-only folder
 access through a desktop dialog. Folder grants last for the current session.
 

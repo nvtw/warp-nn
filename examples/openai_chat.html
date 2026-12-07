@@ -89,8 +89,8 @@ textarea::placeholder { color: var(--muted); }
       <textarea id="prompt" rows="1" placeholder="Message the model…" aria-label="Message"></textarea>
       <div id="attachments"></div>
       <div class="controls">
-        <input id="file" type="file" accept="image/png,.png" multiple hidden>
-        <button type="button" class="control" id="attach"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 13l7-7a4 4 0 0 1 6 6l-9 9a3 3 0 0 1-4-4l8-8"/></svg>Attach PNG</button>
+        <input id="file" type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" multiple hidden>
+        <button type="button" class="control" id="attach"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 13l7-7a4 4 0 0 1 6 6l-9 9a3 3 0 0 1-4-4l8-8"/></svg>Attach image</button>
         <label class="control"><input id="think" type="checkbox">Think</label>
         <button id="send" aria-label="Send"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
         <button id="stop" type="button" hidden>Stop</button>
@@ -104,6 +104,7 @@ textarea::placeholder { color: var(--muted); }
 const $ = id => document.getElementById(id);
 const storageKey = "warp-nn-chat-v1";
 let histories = [], current = null, model = "", controller = null, attachments = [];
+let preparingImages = null;
 let desktopTools = [];
 const suppliedKey = new URLSearchParams(location.hash.slice(1)).get("key");
 let sessionKey = suppliedKey;
@@ -261,25 +262,57 @@ function renderAttachments() {
   });
 }
 $("attach").onclick = () => $("file").click();
-async function attachFiles(files) {
-  if (controller) return;
-  for (const file of files) {
-    if (attachments.length === 4 || file.size > 4 * 1024 * 1024) {
-      $("status").textContent = "Attach up to four PNGs, each at most 4 MiB.";
-      break;
-    }
-    try {
-      const url = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-      if (!url.startsWith("data:image/png;base64,")) throw Error("Choose a PNG image.");
-      attachments.push({type: "image_url", image_url: {url}, name: file.name});
-    } catch (error) { $("status").textContent = error.message || "Unable to attach image."; }
+async function prepareImage(file) {
+  if (!/\.(png|jpe?g|webp)$/i.test(file.name) &&
+      !["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+    throw Error("Choose a PNG, JPEG, or WebP image.");
   }
-  renderAttachments();
+  const image = await createImageBitmap(file);
+  const canvas = document.createElement("canvas");
+  try {
+    const scale = Math.min(1, Math.sqrt(1280 * 720 / (image.width * image.height)));
+    canvas.width = Math.max(1, Math.floor(image.width * scale));
+    canvas.height = Math.max(1, Math.floor(image.height * scale));
+    const context = canvas.getContext("2d", {alpha: false});
+    context.imageSmoothingQuality = "high";
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+    if (!blob || blob.size > 5 * 1024 * 1024) {
+      throw Error("This image is too large to send. Try a smaller image.");
+    }
+    return await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(Error("Unable to read the image."));
+      reader.readAsDataURL(blob);
+    });
+  } finally {
+    image.close();
+  }
+}
+async function attachFiles(files) {
+  if (controller || preparingImages) return;
+  $("clear").disabled = $("attach").disabled = true;
+  $("status").textContent = "Preparing images…";
+  preparingImages = (async () => {
+    try {
+      for (const file of files) {
+        if (attachments.length === 4) throw Error("Attach up to four images.");
+        const url = await prepareImage(file);
+        attachments.push({type: "image_url", image_url: {url}, name: file.name});
+      }
+      $("status").textContent = "";
+      return true;
+    } catch (error) {
+      $("status").textContent = error.message || "Unable to attach image.";
+      return false;
+    } finally {
+      renderAttachments();
+    }
+  })();
+  await preparingImages;
+  preparingImages = null;
+  $("clear").disabled = $("attach").disabled = false;
 }
 $("file").onchange = () => {
   attachFiles([...$("file").files]);
@@ -326,12 +359,16 @@ $("prompt").addEventListener("keydown", event => {
   }
 });
 async function modelReply(messages, answer, reply, signal) {
+  const body = JSON.stringify({
+    model, messages, stream: true, enable_thinking: $("think").checked,
+    ...(desktopTools.length ? {tools: desktopTools} : {})
+  });
+  if (new Blob([body]).size > 8 * 1024 * 1024) {
+    throw Error("This chat is too large to send. Use fewer images or start a new chat.");
+  }
   const response = await fetch("/v1/chat/completions", {
     method: "POST", headers: {"Content-Type": "application/json", ...authHeaders()}, signal,
-    body: JSON.stringify({
-      model, messages, stream: true, enable_thinking: $("think").checked,
-      ...(desktopTools.length ? {tools: desktopTools} : {})
-    })
+    body
   });
   if (!response.ok) {
     const error = await response.json();
@@ -355,7 +392,9 @@ async function modelReply(messages, answer, reply, signal) {
       if (event.error) throw Error(event.error.message || "Request failed.");
       const delta = event.choices?.[0]?.delta;
       reply.content += delta?.content || "";
-      reply.reasoning_content += delta?.reasoning_content || "";
+      if (delta?.reasoning_content) {
+        reply.reasoning_content = (reply.reasoning_content || "") + delta.reasoning_content;
+      }
       for (const call of delta?.tool_calls || []) {
         const item = calls[call.index] ||= {type: "function", function: {name: "", arguments: ""}};
         if (call.id) item.id = call.id;
@@ -364,13 +403,15 @@ async function modelReply(messages, answer, reply, signal) {
       }
     }
     renderText(answer.text, reply.content);
-    answer.thought.textContent = reply.reasoning_content;
+    answer.thought.textContent = reply.reasoning_content || "";
     answer.details.hidden = !reply.reasoning_content;
     $("status").textContent = reply.content ? "Responding…" : reply.reasoning_content ? "Thinking…" : "Preparing prompt…";
     scrollToEnd();
     if (chunk.done) break;
   }
   if (!done) throw Error("Connection ended before the response completed.");
+  reply.content = reply.content.trim();
+  if (reply.reasoning_content) reply.reasoning_content = reply.reasoning_content.trim();
   return calls;
 }
 async function runTool(call, signal) {
@@ -386,6 +427,7 @@ async function runTool(call, signal) {
 }
 $("form").onsubmit = async event => {
   event.preventDefault();
+  if (preparingImages && !await preparingImages) return;
   const prompt = $("prompt").value.trim();
   if ((!prompt && !attachments.length) || controller) return;
   if (!model) { $("status").textContent = "Waiting for a model connection."; return; }
@@ -400,7 +442,7 @@ $("form").onsubmit = async event => {
   renderAttachments();
   controller = new AbortController();
   busy(true);
-  $("status").textContent = "Preparing prompt…";
+  $("status").textContent = queued.length ? "Preparing image prompt…" : "Preparing prompt…";
   scrollToEnd();
   const steps = [];
   let reply;
@@ -417,7 +459,7 @@ $("form").onsubmit = async event => {
       ...message, content: Array.isArray(message.content) ? message.content.map(({name, ...part}) => part) : message.content
     }));
     for (let round = 0; round < 12; round++) {
-      reply = {role: "assistant", content: "", reasoning_content: ""};
+      reply = {role: "assistant", content: ""};
       const calls = await modelReply([...messages, ...steps], answer, reply, controller.signal);
       if (!calls.length) {
         steps.push(reply);
