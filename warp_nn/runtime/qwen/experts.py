@@ -119,14 +119,16 @@ def _get_router(dtype, tile_width, normalize):
             )
         for slot in range(indices.shape[1]):
             expert = wp.tile_extract(wp.tile_argmax(values), 0)
-            probability = wp.exp(wp.tile_extract(values, expert) - maximum)
             indices[row, slot] = expert
-            weights[row, slot] = probability
             if wp.static(normalize):
-                denominator += probability
+                denominator += wp.exp(wp.tile_extract(values, expert) - maximum)
             values = wp.tile_map(remove, values, experts, expert)
         for slot in range(indices.shape[1]):
-            weights[row, slot] = wp.float32(dtype(weights[row, slot] / denominator))
+            # Write the normalization in one pass so another warp cannot read
+            # a probability that this warp has already normalized.
+            expert = indices[row, slot]
+            probability = wp.exp(wp.float32(logits[row, expert]) - maximum)
+            weights[row, slot] = wp.float32(dtype(probability / denominator))
 
     return route
 

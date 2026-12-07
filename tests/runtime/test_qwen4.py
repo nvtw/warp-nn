@@ -19,7 +19,11 @@ from warp_nn.runtime.chat import ChatEncodingCache
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
 from warp_nn.runtime.operators import _allocate_partitioned_gqa, _launch_partitioned_gqa
-from warp_nn.runtime.qwen.experts import QwenMoEPlan, load_qwen_expert_weights
+from warp_nn.runtime.qwen.experts import (
+    QwenMoEPlan,
+    _get_router,
+    load_qwen_expert_weights,
+)
 from warp_nn.runtime.qwen.gated_residual import Qwen4GatedResidual
 from warp_nn.runtime.qwen.ngram import QwenNGramEmbedding, QwenNGramIndex
 from warp_nn.runtime.qwen.per_layer_embedding import Qwen4PerLayerEmbedding
@@ -353,6 +357,29 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
         verified[:2], np.concatenate(sequential[:2]), atol=2e-3, rtol=5e-2
     )
     np.testing.assert_allclose(after_rollback, sequential[2:], atol=2e-3, rtol=5e-2)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_qwen_router_normalizes_each_weight_once_across_warps():
+    rows, experts, top_k = 256, 256, 8
+    source = np.random.default_rng(42).normal(0, 1, (rows, experts)).astype(np.float32)
+    logits = wp.array(source, dtype=wp.bfloat16, device="cuda")
+    indices = wp.empty((rows, top_k), dtype=wp.int32, device="cuda")
+    weights = wp.empty((rows, top_k), dtype=wp.float32, device="cuda")
+    rounded = logits.numpy().astype(np.float32)
+    route = _get_router(wp.bfloat16, experts, True)
+    for _ in range(10):
+        wp.launch_tiled(
+            route,
+            dim=rows,
+            inputs=[logits, indices, weights],
+            block_dim=256,
+            device="cuda",
+        )
+        selected = np.take_along_axis(rounded, indices.numpy(), axis=1)
+        probabilities = np.exp(selected - selected[:, :1])
+        probabilities /= probabilities.sum(axis=1, keepdims=True)
+        np.testing.assert_allclose(weights.numpy(), probabilities, rtol=4e-3)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
