@@ -12,6 +12,7 @@ import warp as wp
 
 from warp_nn.runtime.formats.gguf import BlockQuantizedTensor, PackedQuantizedTensor
 from warp_nn.runtime.kernels import (
+    _decode_e4m3,
     _float_from_fp16_bytes,
     _q3_k_scale,
     _get_dequantize_nvfp4_kernel,
@@ -21,6 +22,55 @@ from warp_nn.runtime.kernels import (
     _get_quantize_nvfp4_kernel,
     _repack_gguf_nvfp4_kernel,
 )
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _dequantize_block_e4m3(
+    packed: wp.array3d[wp.uint8],
+    scales: wp.array3d[wp.float32],
+    block_rows: int,
+    block_columns: int,
+    output: wp.array3d[wp.bfloat16],
+):
+    matrix, row, column = wp.tid()
+    scale = scales[matrix, row // block_rows, column // block_columns]
+    output[matrix, row, column] = wp.bfloat16(
+        _decode_e4m3(packed[matrix, row, column]) * scale
+    )
+
+
+def dequantize_block_e4m3_weight(
+    packed: wp.array, scales: wp.array, block_shape: tuple[int, int]
+) -> wp.array:
+    """Expand one E4M3FN matrix or a stack of expert matrices to BF16."""
+    if packed.dtype != wp.uint8 or packed.ndim not in (2, 3):
+        raise TypeError("E4M3 weights require a byte matrix or stack of byte matrices")
+    if scales.dtype != wp.float32 or scales.device != packed.device:
+        raise TypeError("E4M3 scales must be float32 on the weights' device")
+    block_rows, block_columns = block_shape
+    if block_rows <= 0 or block_columns <= 0:
+        raise ValueError("E4M3 block dimensions must be positive")
+    rows, columns = packed.shape[-2:]
+    scale_rows = (rows + block_rows - 1) // block_rows
+    scale_columns = (columns + block_columns - 1) // block_columns
+    expected_scales = (*packed.shape[:-2], scale_rows, scale_columns)
+    if scales.shape != expected_scales:
+        raise ValueError(f"E4M3 scales must have shape {expected_scales}")
+    output = wp.empty(packed.shape, dtype=wp.bfloat16, device=packed.device)
+    matrices = packed.shape[0] if packed.ndim == 3 else 1
+    wp.launch(
+        _dequantize_block_e4m3,
+        dim=(matrices, rows, columns),
+        inputs=[
+            packed.reshape((matrices, rows, columns)),
+            scales.reshape((matrices, scale_rows, scale_columns)),
+            block_rows,
+            block_columns,
+        ],
+        outputs=[output.reshape((matrices, rows, columns))],
+        device=packed.device,
+    )
+    return output
 
 
 @wp.kernel(enable_backward=False, module="unique")

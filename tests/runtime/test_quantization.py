@@ -10,6 +10,7 @@ import warp as wp
 from tests.utilities import is_device_available
 from warp_nn.runtime.formats.gguf import BlockQuantizedTensor
 from warp_nn.runtime.quantization import (
+    dequantize_block_e4m3_weight,
     dequantize_q8_0_weight,
     estimate_loaded_weight_bytes,
     is_q8_linear_weight,
@@ -18,6 +19,21 @@ from warp_nn.runtime.quantization import (
     q8_storage_nbytes,
     quantize_q8_0_weight,
 )
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_block_scaled_e4m3_weights_use_per_matrix_scales(stacked):
+    data = np.array([[56, 184, 1], [126, 0, 56], [56, 184, 1]], dtype=np.uint8)
+    decoded = np.array([[1, -1, 2**-9], [448, 0, 1], [1, -1, 2**-9]], dtype=np.float32)
+    scales = np.array([[1, 2], [4, 8]], dtype=np.float32)
+    if stacked:
+        data = np.stack((data, data))
+        scales = np.stack((scales, 2 * scales))
+    expanded = scales.repeat(2, axis=-2).repeat(2, axis=-1)[..., :3, :3]
+    result = dequantize_block_e4m3_weight(
+        wp.array(data, device="cpu"), wp.array(scales, device="cpu"), (2, 2)
+    )
+    np.testing.assert_array_equal(result.numpy(), decoded * expanded)
 
 
 @dataclass(frozen=True)

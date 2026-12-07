@@ -939,13 +939,10 @@ def _gather_block_quantized_int8_kernel(
     )
 
 
-@wp.kernel(enable_backward=False)
-def _dequantize_e4m3_kernel(
-    packed: wp.array1d[wp.uint8], scale: wp.array1d[Any], output: wp.array1d[Any]
-):
-    """Convert finite E4M3 values to ``output.dtype`` and apply one scale."""
-    index = wp.tid()
-    bits = wp.int32(packed[index])
+@wp.func
+def _decode_e4m3(value: wp.uint8) -> wp.float32:
+    """Decode finite E4M3FN values from a Safetensors payload."""
+    bits = wp.int32(value)
     exponent = (bits >> 3) & 15
     mantissa = bits & 7
     magnitude = wp.float32(mantissa) * wp.float32(0.001953125)
@@ -955,7 +952,16 @@ def _dequantize_e4m3_kernel(
         ) * wp.pow(wp.float32(2.0), wp.float32(exponent - 7))
     if bits & 128:
         magnitude = -magnitude
-    output[index] = output.dtype(magnitude * wp.float32(scale[0]))
+    return magnitude
+
+
+@wp.kernel(enable_backward=False)
+def _dequantize_e4m3_kernel(
+    packed: wp.array1d[wp.uint8], scale: wp.array1d[Any], output: wp.array1d[Any]
+):
+    """Convert finite E4M3 values to ``output.dtype`` and apply one scale."""
+    index = wp.tid()
+    output[index] = output.dtype(_decode_e4m3(packed[index]) * wp.float32(scale[0]))
 
 
 def _create_gather_q8_0_rows_kernel(dtype: type):
@@ -2246,12 +2252,15 @@ def _get_dequantize_nbits_kernel(bits: int, block_size: int, dtype: type):
     return _dequantize_nbits_kernel_cache[key]
 
 
-def _create_rms_norm_kernels(tile_width: int, dtype: type, scale_dtype: type):
+def _create_rms_norm_kernels(
+    tile_width: int, dtype: type, scale_dtype: type, groups: int
+):
     """Build RMSNorm and residual-RMSNorm kernels for ``tile_width``.
     Tiles zero-pad widths that are not exact multiples."""
     TILE_WIDTH = tile_width
     DTYPE = dtype
     SCALE_DTYPE = scale_dtype
+    GROUPS = groups
 
     @wp.func
     def square(value: dtype):
@@ -2318,7 +2327,10 @@ def _create_rms_norm_kernels(tile_width: int, dtype: type, scale_dtype: type):
         for tile_index in range((x.shape[1] + TILE_WIDTH - 1) / TILE_WIDTH):
             offset = tile_index * TILE_WIDTH
             values = wp.tile_load(x[row], shape=(TILE_WIDTH,), offset=(offset,))
-            scales = wp.tile_load(scale, shape=(TILE_WIDTH,), offset=(offset,))
+            scale_offset_by_group = (row % GROUPS) * x.shape[1]
+            scales = wp.tile_load(
+                scale, shape=(TILE_WIDTH,), offset=(scale_offset_by_group + offset,)
+            )
             wp.tile_store(
                 output[row],
                 wp.tile_map(normalize, values, scales, inverse_rms, scale_offset),
@@ -2370,10 +2382,12 @@ def _create_rms_norm_kernels(tile_width: int, dtype: type, scale_dtype: type):
 _rms_norm_kernel_cache = {}
 
 
-def _get_rms_norm_kernels(width: int, dtype: type, scale_dtype: type | None = None):
+def _get_rms_norm_kernels(
+    width: int, dtype: type, scale_dtype: type | None = None, *, groups: int = 1
+):
     """Return cached RMSNorm kernels and the padded tile width."""
     tile_width = min(512, max(32, 1 << (width - 1).bit_length()))
-    key = (tile_width, dtype, scale_dtype or dtype)
+    key = (tile_width, dtype, scale_dtype or dtype, groups)
     if key not in _rms_norm_kernel_cache:
         _rms_norm_kernel_cache[key] = _create_rms_norm_kernels(*key)
     return tile_width, _rms_norm_kernel_cache[key]

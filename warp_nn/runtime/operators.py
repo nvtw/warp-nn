@@ -783,7 +783,9 @@ def plan_linear(
             )
 
 
-def _plan_rms_norm_buffers(op, x_name, scale_name, tensors, shapes, device, dtype):
+def _plan_rms_norm_buffers(
+    op, x_name, scale_name, tensors, shapes, device, dtype, *, groups=1
+):
     shape = shapes[x_name]
     rows, width = int(np.prod(shape[:-1])), shape[-1]
     dtype = dtype or tensors[x_name].dtype
@@ -802,11 +804,15 @@ def _plan_rms_norm_buffers(op, x_name, scale_name, tensors, shapes, device, dtyp
     output = wp.empty(shape, dtype=dtype, device=device)
     tensors[op.outputs[0]] = output
     shapes[op.outputs[0]] = shape
+    if groups < 1 or width % groups:
+        raise ValueError("RMSNorm groups must divide the activation width")
+    rows *= groups
+    width //= groups
     op.attrs.update(
         {"_rows": rows, "_width": width, "_output_2d": output.reshape((rows, width))}
     )
     op.attrs["_tile_width"], op.attrs["_rms_norm_kernels"] = _get_rms_norm_kernels(
-        width, dtype, scale_dtype
+        width, dtype, scale_dtype, groups=groups
     )
 
 
@@ -816,10 +822,12 @@ def plan_rms_norm(
     shapes: dict[str, tuple[int, ...]],
     device,
     dtype=None,
+    *,
+    groups=1,
 ):
     """Allocate and specialize last-axis RMS normalization."""
     _plan_rms_norm_buffers(
-        op, op.inputs[0], op.inputs[1], tensors, shapes, device, dtype
+        op, op.inputs[0], op.inputs[1], tensors, shapes, device, dtype, groups=groups
     )
 
 
