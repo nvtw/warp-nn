@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 import shutil
 from pathlib import Path
 import subprocess
@@ -128,10 +129,50 @@ FILE_TOOL_SCHEMAS = (
 
 OPEN_IMAGE_SCHEMA = _schema(
     "open_image",
-    "Open a PNG in the trusted workspace and see its visual contents. Pass a workspace-relative path.",
+    "See the visual contents of a PNG. Use a workspace-relative path or an absolute path in a user-approved folder.",
     {"path": {"type": "string"}},
     ("path",),
 )
+REQUEST_DIRECTORY_SCHEMA = _schema(
+    "request_directory",
+    "Ask the user in a desktop dialog for read-only access to an external directory needed for their request.",
+    {"path": {"type": "string"}, "reason": {"type": "string"}},
+    ("path", "reason"),
+)
+_READ_TOOLS = frozenset(("read_file", "list_files", "search_files"))
+
+
+def desktop_directory_prompt():
+    """Return a local approval callback when Zenity and a desktop are available."""
+    zenity = shutil.which("zenity")
+    if not zenity or not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        return None
+
+    def approve(path, reason):
+        result = subprocess.run(
+            [
+                zenity,
+                "--question",
+                "--title=Qwen4 requests folder access",
+                "--width=560",
+                "--modal",
+                "--no-markup",
+                "--default-cancel",
+                "--ok-label=Allow read-only",
+                "--cancel-label=Deny",
+                "--timeout=120",
+                f"--text=Requested folder\n{path}\n\nReason\n{reason}\n\nAllow read-only access for this console session?",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=125,
+        )
+        return result.returncode == 0
+
+    return approve
 
 
 @dataclass(frozen=True)
@@ -206,12 +247,15 @@ class CodingTools:
         state_dir=None,
         read_only=(),
         open_images=False,
+        directory_prompt=None,
     ):
         if shell not in ("sandbox", "unsafe", "none"):
             raise ValueError("shell must be 'sandbox', 'unsafe', or 'none'")
         self.root = Path(root).resolve()
         self.shell = shell
         self.open_images = open_images
+        self.directory_prompt = directory_prompt
+        self.approved_directories = set()
         self.limits = limits or SandboxLimits()
         self.read_only = tuple(
             str(Path(path).resolve(strict=True)) for path in read_only
@@ -222,6 +266,7 @@ class CodingTools:
         self.schemas = (
             FILE_TOOL_SCHEMAS
             + ((OPEN_IMAGE_SCHEMA,) if open_images else ())
+            + ((REQUEST_DIRECTORY_SCHEMA,) if directory_prompt is not None else ())
             + (PROGRESS_TOOL_SCHEMA,)
             + (
                 (COMMAND_TOOL_SCHEMA,) + JOB_TOOL_SCHEMAS
@@ -277,6 +322,8 @@ class CodingTools:
                 return "Progress checkpoint saved."
             if name == "open_image" and self.open_images:
                 return self._open_image(**arguments)
+            if name == "request_directory" and self.directory_prompt is not None:
+                return self._request_directory(**arguments, cancelled=cancelled)
             if name in ("write_file", "edit_file", "set_executable") and any(
                 job["thread"].is_alive() for job in self.jobs.values()
             ):
@@ -284,13 +331,24 @@ class CodingTools:
                     "a command is still running; poll or cancel it before editing files"
                 )
             if name in {schema["function"]["name"] for schema in FILE_TOOL_SCHEMAS}:
+                root = self.root
+                arguments = dict(arguments)
+                if name in _READ_TOOLS:
+                    root, arguments["path"] = self._read_location(
+                        arguments.get("path", ".")
+                    )
                 if self.shell == "sandbox":
                     if not is_sandbox_available():
                         raise RuntimeError(
                             "sandbox unavailable; file tools fail closed"
                         )
                     request = json.dumps(
-                        {"name": name, "arguments": dict(arguments), "rg": self._rg}
+                        {
+                            "name": name,
+                            "arguments": arguments,
+                            "rg": self._rg,
+                            "root": str(root),
+                        }
                     )
                     if len(request) > 8 * 1024**2:
                         raise ValueError("tool request too large")
@@ -301,14 +359,13 @@ class CodingTools:
                         cancelled=cancelled,
                         input_text=request,
                         limits=self.limits,
-                        read_only=self.read_only,
+                        read_only=self.read_only
+                        + ((str(root),) if root != self.root else ()),
                     )
                     if result.returncode:
                         return f"Error: file worker exited {result.returncode}\n{result.stdout}"
                     return result.stdout.rstrip()
-                return getattr(workspace_files.WorkspaceFiles(self.root), name)(
-                    **arguments
-                )
+                return getattr(workspace_files.WorkspaceFiles(root), name)(**arguments)
             if not self.shell_available:
                 raise ValueError(f"unknown tool {name!r}")
             methods = {
@@ -323,8 +380,42 @@ class CodingTools:
         except Exception as error:
             return f"Error: {error}"
 
+    def _read_location(self, path):
+        if isinstance(path, str) and Path(path).is_absolute():
+            requested = Path(path)
+            if ".." in requested.parts:
+                raise ValueError("parent traversal is outside the permitted folder")
+            for root in self.approved_directories:
+                if requested.is_relative_to(root):
+                    return root, requested.relative_to(root).as_posix()
+            raise ValueError(
+                "path is outside the trusted folder; ask with request_directory if available"
+            )
+        return self.root, path
+
+    def _request_directory(self, path, reason, cancelled=None):
+        if (
+            not isinstance(path, str)
+            or not Path(path).is_absolute()
+            or any(ord(c) < 32 for c in path)
+        ):
+            raise ValueError("provide an absolute directory path")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise ValueError("provide a reason of 1 to 500 characters")
+        root = Path(path).resolve(strict=True)
+        if not root.is_dir() or any(ord(c) < 32 for c in str(root)):
+            raise ValueError("provide an existing directory")
+        if root in self.approved_directories:
+            return f"Read-only access already granted to {root}."
+        if not self.directory_prompt(root, reason) or (cancelled and cancelled()):
+            return "Directory access was not granted."
+        self.approved_directories.add(root)
+        return f"Read-only access granted to {root} for this session. Use its absolute path."
+
     def _open_image(self, path):
-        files = workspace_files.WorkspaceFiles(self.root)
+        name = path
+        root, path = self._read_location(path)
+        files = workspace_files.WorkspaceFiles(root)
         files.parts(path)
         if Path(path).suffix.lower() != ".png":
             raise ValueError("open_image requires a PNG file")
@@ -335,7 +426,7 @@ class CodingTools:
         snapshot = directory / (hashlib.sha256(data).hexdigest() + ".png")
         if not snapshot.is_file():
             snapshot.write_bytes(data)
-        return OpenedImage(path, snapshot)
+        return OpenedImage(name, snapshot)
 
     @staticmethod
     def _duration(value, maximum):

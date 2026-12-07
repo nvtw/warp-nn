@@ -60,7 +60,11 @@ from warp_nn.runtime.chat import (
     ReasoningStream,
     split_tool_prefix,
 )
-from warp_nn.runtime.services.coding_tools import CodingTools, OpenedImage
+from warp_nn.runtime.services.coding_tools import (
+    CodingTools,
+    OpenedImage,
+    desktop_directory_prompt,
+)
 from warp_nn.runtime.sampling import validate_sampling
 
 
@@ -534,6 +538,11 @@ def main(argv=None, *, coding_agent=False):
     open_images = processor is not None and getattr(
         tokenizer, "separate_vision_controls", False
     )
+    directory_prompt = (
+        desktop_directory_prompt()
+        if workspace_session and args.prompt is None
+        else None
+    )
     thinking = (
         tokenizer.default_enable_thinking if args.thinking is None else args.thinking
     )
@@ -611,6 +620,13 @@ def main(argv=None, *, coding_agent=False):
             + "\nRead-only dependency paths available to commands: "
             + ", ".join(str(p.resolve()) for p in args.sandbox_read_only)
         )
+    if directory_prompt is not None:
+        system = (
+            (system or "")
+            + " If a user asks you to read an external folder, use request_directory to show a desktop approval prompt. "
+            "After approval, use the folder's absolute path with list_files, read_file, search_files, or open_image. "
+            "If approval is declined, continue without that folder."
+        )
     messages = [] if system is None else [{"role": "system", "content": system}]
     session_store = ChatSessionStore(args.model_dir, args.chat_dir)
     session_id = session_store.new_id()
@@ -649,6 +665,7 @@ def main(argv=None, *, coding_agent=False):
             ),
             read_only=args.sandbox_read_only,
             open_images=open_images,
+            directory_prompt=directory_prompt,
             state_dir=workspace_session.directory / "logs"
             if workspace_session
             else None,
@@ -693,6 +710,8 @@ def main(argv=None, *, coding_agent=False):
     )
     if coding_tools:
         print(f"Coding tools confined to trusted folder {coding_tools.root}.")
+        if directory_prompt is not None:
+            print("External folder requests open a desktop approval dialog.")
         if coding_tools.shell == "unsafe":
             print(
                 "Warning: shell commands are unsandboxed and can modify files outside that folder."
@@ -974,7 +993,7 @@ def main(argv=None, *, coding_agent=False):
                         print("[Cancelled.]")
                         break
                     if isinstance(result, OpenedImage):
-                        text = f"Opened workspace image {result.name!r}."
+                        text = f"Opened image {result.name!r}."
                         _show_tool_result(text)
                         result = _media_message(text, [("image", result.snapshot)])
                     else:

@@ -59,8 +59,12 @@ your system's temporary-directory cleanup policy.
   offsets. Search supports literal strings, regex (with an installed ripgrep),
   filename globs and up to five surrounding lines. Offsets count output records;
   restart pagination if files change between requests.
-- With Qwen4 and `--multimodal`, `open_image` attaches a workspace PNG to the
-  tool result so the model can inspect it. Use a workspace-relative path.
+- With Qwen4 and `--multimodal`, `open_image` attaches a PNG to the tool result
+  so the model can inspect it. Use a workspace-relative path or an absolute path
+  in an approved folder.
+- On a desktop with Zenity, `request_directory` asks for session-only, read-only
+  access to a specific external folder. Approval lets the file and image tools
+  read from the original location.
 - `read_file` returns numbered lines, a SHA256 and a continuation marker. Text
   tools accept files up to 4 MiB; use a bounded command for larger data.
 - `write_file` atomically replaces a file. `edit_file` applies one exact replacement

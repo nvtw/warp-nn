@@ -114,6 +114,45 @@ def test_open_image_attaches_an_immutable_workspace_png(tmp_path):
     tools.close()
 
 
+def test_directory_approval_grants_session_reads_without_copying(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    external = tmp_path / "outside"
+    external.mkdir()
+    document = external / "notes.txt"
+    document.write_text("approved content")
+    write_png_rgb8(external / "probe.png", np.zeros((2, 2, 3), dtype=np.uint8))
+    (external / "link.txt").symlink_to(tmp_path / "not-approved.txt")
+    (tmp_path / "not-approved.txt").write_text("private content")
+    answers = iter((False, True))
+    requests = []
+
+    def approve(path, reason):
+        requests.append((path, reason))
+        return next(answers)
+
+    tools = CodingTools(root, open_images=True, directory_prompt=approve)
+    request = {"path": str(external), "reason": "Inspect the documents"}
+    assert "not granted" in tools.execute("request_directory", request)
+    assert tools.execute("read_file", {"path": str(document)}).startswith("Error:")
+    assert "access granted" in tools.execute("request_directory", request)
+    assert requests == [(external, request["reason"])] * 2
+    assert "notes.txt" in tools.execute("list_files", {"path": str(external)})
+    assert "approved content" in tools.execute("read_file", {"path": str(document)})
+    assert isinstance(
+        tools.execute("open_image", {"path": str(external / "probe.png")}), OpenedImage
+    )
+    assert tools.execute("read_file", {"path": str(external / "link.txt")}).startswith(
+        "Error:"
+    )
+    assert tools.execute(
+        "write_file", {"path": str(document), "content": "bad"}
+    ).startswith("Error:")
+    assert not list(root.iterdir())
+    assert document.read_text() == "approved content"
+    tools.close()
+
+
 def test_coding_example_requires_explicit_root_and_sandbox(tmp_path, monkeypatch):
     import pytest
     from examples.coding_agent import main

@@ -273,7 +273,7 @@ class WorkspaceFiles:
     ):
         if not isinstance(query, str) or not query:
             raise ValueError("query must be a non-empty string")
-        self.parts(path)
+        parts = self.parts(path)
         context = min(5, max(0, int(context_lines)))
         # rg's linear-time regex engine avoids Python regex denial of service.
         # It runs inside the same sandbox, with configuration disabled.
@@ -309,9 +309,11 @@ class WorkspaceFiles:
                 command.append("--fixed-strings")
             # Explicit file arguments can follow a symlink; reject those before
             # handing the path to rg. Directory links are never followed by rg.
-            target = self.root / path
-            if not target.is_dir():
-                self.read_bytes(path)
+            if parts:
+                with self.parent(path) as (parent, name):
+                    mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+                if not stat.S_ISDIR(mode):
+                    self.read_bytes(path)
             command.extend(["--", query, path])
             with tempfile.TemporaryFile() as errors:
                 process = subprocess.Popen(
@@ -413,7 +415,7 @@ class WorkspaceFiles:
 if __name__ == "__main__":
     try:
         request = json.load(sys.stdin)
-        worker = WorkspaceFiles(Path.cwd(), rg=request.get("rg"))
+        worker = WorkspaceFiles(request.get("root") or Path.cwd(), rg=request.get("rg"))
         if request["name"] not in {
             "read_file",
             "list_files",
