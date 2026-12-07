@@ -22,6 +22,7 @@ from warp_nn.runtime.kernels import (
     _get_prefill_mma_linear_kernel,
     _get_matmul_int8_q8_kernel,
     _get_linear_attention_kernel,
+    _get_lp_normalization_kernel,
     _prepare_gated_delta_kernel,
     _relu2_kernel,
     _reorder_heads_kernel,
@@ -1124,6 +1125,58 @@ def test_bfloat16_top_k_real_vocabulary_resource_shape():
 
     expected = np.lexsort((np.arange(vocabulary), -host_logits))[:top_k]
     np.testing.assert_array_equal(tokens.numpy()[0], expected)
+
+
+def test_packed_l2_normalization_preserves_convolution_values():
+    device = "cuda:0"
+    if not is_device_available(device):
+        pytest.skip("CUDA is not available")
+    rows, heads, width, value_width = 4, 6, 7, 11
+    source = (
+        np.random.default_rng(41)
+        .normal(size=(rows, heads * width + value_width))
+        .astype(np.float32)
+    )
+    conv = wp.array(source, dtype=wp.bfloat16, device=device)
+    original = conv.numpy()
+    heads_view = wp.array(
+        ptr=conv.ptr,
+        shape=(rows, heads, width),
+        strides=(conv.strides[0], width * conv.strides[1], conv.strides[1]),
+        capacity=conv.capacity,
+        dtype=conv.dtype,
+        device=device,
+        copy=False,
+    )
+    block, packed = _get_lp_normalization_kernel(width, conv.dtype, packed=True)
+    wp.launch_tiled(
+        packed,
+        dim=rows * heads,
+        inputs=[heads_view, heads_view, 1.0e-6],
+        block_dim=block,
+        device=device,
+    )
+    separate = wp.array(
+        original[:, : heads * width].astype(np.float32).reshape(-1, width),
+        dtype=conv.dtype,
+        device=device,
+    )
+    expected = wp.empty_like(separate)
+    block, normal = _get_lp_normalization_kernel(width, conv.dtype)
+    wp.launch_tiled(
+        normal,
+        dim=rows * heads,
+        inputs=[separate, expected, 1.0e-6],
+        block_dim=block,
+        device=device,
+    )
+    actual = conv.numpy()
+    np.testing.assert_array_equal(
+        actual[:, : heads * width], expected.numpy().reshape(rows, -1)
+    )
+    np.testing.assert_array_equal(
+        actual[:, heads * width :], original[:, heads * width :]
+    )
 
 
 @pytest.mark.parametrize("tiled_value_heads", [False, True])

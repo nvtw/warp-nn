@@ -2852,10 +2852,11 @@ def _get_sparse_expert_kernels(dtype, experts, top_k, groups=1, topk_groups=1):
     return _create_sparse_expert_kernels(dtype, experts, top_k, groups, topk_groups)
 
 
-def _create_lp_normalization_kernel(tile_width: int, dtype: type):
+def _create_lp_normalization_kernel(tile_width: int, dtype: type, packed: bool):
     """Build row-wise L2 normalization using ``tile_width`` lanes."""
     TILE_WIDTH = tile_width
     DTYPE = dtype
+    NDIM = 3 if packed else 2
 
     @wp.func
     def square(value: dtype):
@@ -2868,15 +2869,23 @@ def _create_lp_normalization_kernel(tile_width: int, dtype: type):
 
     @wp.kernel(enable_backward=False, module="unique")
     def kernel(
-        x: wp.array2d(dtype=DTYPE), output: wp.array2d(dtype=DTYPE), epsilon: float
+        x: wp.array(dtype=DTYPE, ndim=NDIM),
+        output: wp.array(dtype=DTYPE, ndim=NDIM),
+        epsilon: float,
     ):
         """Normalize each row to unit L2 norm."""
         row = wp.tid()
+        if wp.static(NDIM == 3):
+            source = x[row / x.shape[1], row % x.shape[1]]
+            target = output[row / x.shape[1], row % x.shape[1]]
+        else:
+            source = x[row]
+            target = output[row]
         typed_zero = DTYPE(0.0)
         partials = wp.tile_zeros(shape=(TILE_WIDTH,), dtype=wp.float32)
-        for tile_index in range((x.shape[1] + TILE_WIDTH - 1) / TILE_WIDTH):
+        for tile_index in range((source.shape[0] + TILE_WIDTH - 1) / TILE_WIDTH):
             values = wp.tile_load(
-                x[row], shape=(TILE_WIDTH,), offset=(tile_index * TILE_WIDTH,)
+                source, shape=(TILE_WIDTH,), offset=(tile_index * TILE_WIDTH,)
             )
             partials += wp.tile_map(square, values)
         norm = wp.sqrt(
@@ -2885,11 +2894,11 @@ def _create_lp_normalization_kernel(tile_width: int, dtype: type):
             + wp.float32(typed_zero)
         )
         inverse_norm = wp.float32(1.0) / wp.max(norm, wp.float32(1.0e-12))
-        for tile_index in range((x.shape[1] + TILE_WIDTH - 1) / TILE_WIDTH):
+        for tile_index in range((source.shape[0] + TILE_WIDTH - 1) / TILE_WIDTH):
             offset = tile_index * TILE_WIDTH
-            values = wp.tile_load(x[row], shape=(TILE_WIDTH,), offset=(offset,))
+            values = wp.tile_load(source, shape=(TILE_WIDTH,), offset=(offset,))
             wp.tile_store(
-                output[row],
+                target,
                 wp.tile_map(normalize, values, inverse_norm),
                 offset=(offset,),
             )
@@ -2900,10 +2909,10 @@ def _create_lp_normalization_kernel(tile_width: int, dtype: type):
 _lp_normalization_kernel_cache = {}
 
 
-def _get_lp_normalization_kernel(width: int, dtype: type):
-    """Return a cached L2-normalization kernel and padded tile width."""
+def _get_lp_normalization_kernel(width: int, dtype: type, *, packed: bool = False):
+    """Return an L2 kernel for rows or packed [token, head, channel] buffers."""
     tile_width = min(512, max(32, 1 << (width - 1).bit_length()))
-    key = (tile_width, dtype)
+    key = (tile_width, dtype, packed)
     if key not in _lp_normalization_kernel_cache:
         _lp_normalization_kernel_cache[key] = _create_lp_normalization_kernel(*key)
     return tile_width, _lp_normalization_kernel_cache[key]

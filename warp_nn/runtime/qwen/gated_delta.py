@@ -14,7 +14,6 @@ from warp_nn.runtime.kernels import (
     _get_lp_normalization_kernel,
     _linear_attention_value_blocks,
     _prepare_gated_delta_kernel,
-    _split_last_axis_kernel,
     _update_conv_rows_state_kernel,
 )
 
@@ -59,24 +58,27 @@ class QwenGatedDeltaPlan:
         layer["b"] = self._linear(
             f"layer.{index}.b", x, attn + "in_proj_b.weight", projection_q8_cache
         )
+        qk_heads = 2 * self.runner.linear_key_heads
+        key_size = self.runner.linear_key_size
+        qk_width = qk_heads * key_size
         conv_dim = (
-            self.runner.linear_key_heads * self.runner.linear_key_size * 2
-            + self.runner.linear_value_heads * self.runner.linear_value_size
+            qk_width + self.runner.linear_value_heads * self.runner.linear_value_size
         )
-        layer["conv"] = wp.empty(
-            (self.rows, conv_dim), dtype=self.dtype, device=self.device
+        conv = wp.empty((self.rows, conv_dim), dtype=self.dtype, device=self.device)
+        layer["conv"] = conv
+        # Keep the full convolution row stride between packed Q/K rows.
+        layer["qk"] = wp.array(
+            ptr=conv.ptr,
+            shape=(self.rows, qk_heads, key_size),
+            strides=(conv.strides[0], key_size * conv.strides[1], conv.strides[1]),
+            capacity=conv.capacity,
+            dtype=self.dtype,
+            device=self.device,
+            copy=False,
         )
-        widths = (
-            self.runner.linear_key_heads * self.runner.linear_key_size,
-            self.runner.linear_key_heads * self.runner.linear_key_size,
-            self.runner.linear_value_heads * self.runner.linear_value_size,
-        )
-        layer["q"], layer["k"], layer["v"] = (
-            wp.empty((self.rows, width), dtype=self.dtype, device=self.device)
-            for width in widths
-        )
-        layer["q_norm"] = wp.empty_like(layer["q"])
-        layer["k_norm"] = wp.empty_like(layer["k"])
+        layer["q_norm"] = conv[:, : qk_width // 2]
+        layer["k_norm"] = conv[:, qk_width // 2 : qk_width]
+        layer["v"] = conv[:, qk_width:]
         layer["decay"] = wp.empty(
             (self.rows, self.runner.linear_value_heads),
             dtype=wp.float32,
@@ -90,7 +92,7 @@ class QwenGatedDeltaPlan:
         )
         layer["gated"] = wp.empty_like(layer["core"])
         layer["lp_block"], layer["lp_kernel"] = _get_lp_normalization_kernel(
-            self.runner.linear_key_size, self.dtype
+            key_size, self.dtype, packed=True
         )
         layer["attention_kernel"] = _get_linear_attention_kernel(
             self.runner.linear_key_size,
@@ -137,6 +139,53 @@ class QwenGatedDeltaPlan:
             attn + "out_proj.weight",
         )
 
+    def _prepare_linear_attention(self, layer: dict, index: int) -> None:
+        wp.launch_tiled(
+            layer["lp_kernel"],
+            dim=self.rows * layer["qk"].shape[1],
+            inputs=[layer["qk"], layer["qk"], 1.0e-6],
+            block_dim=layer["lp_block"],
+            device=self.device,
+        )
+        wp.launch(
+            _prepare_gated_delta_kernel,
+            dim=layer["decay"].shape,
+            inputs=[
+                self.tensors[layer["a"].outputs[0]],
+                self.tensors[layer["b"].outputs[0]],
+                self.runner.weights[
+                    f"model.language_model.layers.{index}.linear_attn.A_log"
+                ],
+                self.runner.weights[
+                    f"model.language_model.layers.{index}.linear_attn.dt_bias"
+                ],
+                self.runner.ssm_a_is_decay,
+                layer["decay"],
+                layer["beta"],
+            ],
+            device=self.device,
+        )
+
+    def _finish_linear_attention(self, layer: dict, index: int) -> None:
+        wp.launch_tiled(
+            layer["gated_kernel"],
+            dim=self.rows * self.runner.linear_value_heads,
+            inputs=[
+                layer["core"].reshape((-1, self.runner.linear_value_size)),
+                self.tensors[layer["z"].outputs[0]].reshape(
+                    (-1, self.runner.linear_value_size)
+                ),
+                self.runner.weights[
+                    f"model.language_model.layers.{index}.linear_attn.norm.weight"
+                ].reshape((1, self.runner.linear_value_size)),
+                layer["gated"].reshape((-1, self.runner.linear_value_size)),
+                self.runner.epsilon,
+            ],
+            block_dim=layer["gated_block"],
+            device=self.device,
+        )
+        self._execute_op(layer["output"])
+
     def _execute_linear_attention_batch(self, layer: dict, index: int) -> None:
         for name in ("qkv", "z", "a", "b"):
             self._execute_op(layer[name])
@@ -156,15 +205,6 @@ class QwenGatedDeltaPlan:
             ],
             device=self.device,
         )
-        offset = 0
-        for output in (layer["q"], layer["k"], layer["v"]):
-            wp.launch(
-                _split_last_axis_kernel,
-                dim=output.shape,
-                inputs=[layer["conv"], output, offset],
-                device=self.device,
-            )
-            offset += output.shape[1]
         wp.launch(
             layer["conv_batch_kernels"][1],
             dim=qkv.shape,
@@ -176,39 +216,7 @@ class QwenGatedDeltaPlan:
             ],
             device=self.device,
         )
-        for source, output in (
-            (layer["q"], layer["q_norm"]),
-            (layer["k"], layer["k_norm"]),
-        ):
-            wp.launch_tiled(
-                layer["lp_kernel"],
-                dim=self.rows * self.runner.linear_key_heads,
-                inputs=[
-                    source.reshape((-1, self.runner.linear_key_size)),
-                    output.reshape((-1, self.runner.linear_key_size)),
-                    1.0e-6,
-                ],
-                block_dim=layer["lp_block"],
-                device=self.device,
-            )
-        wp.launch(
-            _prepare_gated_delta_kernel,
-            dim=layer["decay"].shape,
-            inputs=[
-                self.tensors[layer["a"].outputs[0]],
-                self.tensors[layer["b"].outputs[0]],
-                self.runner.weights[
-                    f"model.language_model.layers.{index}.linear_attn.A_log"
-                ],
-                self.runner.weights[
-                    f"model.language_model.layers.{index}.linear_attn.dt_bias"
-                ],
-                self.runner.ssm_a_is_decay,
-                layer["decay"],
-                layer["beta"],
-            ],
-            device=self.device,
-        )
+        self._prepare_linear_attention(layer, index)
         wp.launch_tiled(
             layer["attention_kernel_batch"],
             dim=self.rows
@@ -232,24 +240,7 @@ class QwenGatedDeltaPlan:
             block_dim=32,
             device=self.device,
         )
-        wp.launch_tiled(
-            layer["gated_kernel"],
-            dim=self.rows * self.runner.linear_value_heads,
-            inputs=[
-                layer["core"].reshape((-1, self.runner.linear_value_size)),
-                self.tensors[layer["z"].outputs[0]].reshape(
-                    (-1, self.runner.linear_value_size)
-                ),
-                self.runner.weights[
-                    f"model.language_model.layers.{index}.linear_attn.norm.weight"
-                ].reshape((1, self.runner.linear_value_size)),
-                layer["gated"].reshape((-1, self.runner.linear_value_size)),
-                self.runner.epsilon,
-            ],
-            block_dim=layer["gated_block"],
-            device=self.device,
-        )
-        self._execute_op(layer["output"])
+        self._finish_linear_attention(layer, index)
 
     def _execute_linear_attention(self, layer: dict, index: int) -> None:
         if self.decode_batch:
@@ -274,54 +265,13 @@ class QwenGatedDeltaPlan:
             ],
             device=self.device,
         )
-        offset = 0
-        for output in (layer["q"], layer["k"], layer["v"]):
-            wp.launch(
-                _split_last_axis_kernel,
-                dim=output.shape,
-                inputs=[layer["conv"], output, offset],
-                device=self.device,
-            )
-            offset += output.shape[1]
         wp.launch(
             _update_conv_rows_state_kernel,
             dim=qkv.shape[1],
             inputs=[qkv, self.runner.conv_states[index]],
             device=self.device,
         )
-        for source, output in (
-            (layer["q"], layer["q_norm"]),
-            (layer["k"], layer["k_norm"]),
-        ):
-            wp.launch_tiled(
-                layer["lp_kernel"],
-                dim=self.rows * self.runner.linear_key_heads,
-                inputs=[
-                    source.reshape((-1, self.runner.linear_key_size)),
-                    output.reshape((-1, self.runner.linear_key_size)),
-                    1.0e-6,
-                ],
-                block_dim=layer["lp_block"],
-                device=self.device,
-            )
-        wp.launch(
-            _prepare_gated_delta_kernel,
-            dim=layer["decay"].shape,
-            inputs=[
-                self.tensors[layer["a"].outputs[0]],
-                self.tensors[layer["b"].outputs[0]],
-                self.runner.weights[
-                    f"model.language_model.layers.{index}.linear_attn.A_log"
-                ],
-                self.runner.weights[
-                    f"model.language_model.layers.{index}.linear_attn.dt_bias"
-                ],
-                self.runner.ssm_a_is_decay,
-                layer["decay"],
-                layer["beta"],
-            ],
-            device=self.device,
-        )
+        self._prepare_linear_attention(layer, index)
         state = self.runner.recurrent_states[index]
         wp.launch_tiled(
             layer["attention_kernel"],
@@ -351,21 +301,4 @@ class QwenGatedDeltaPlan:
             block_dim=32,
             device=self.device,
         )
-        wp.launch_tiled(
-            layer["gated_kernel"],
-            dim=self.rows * self.runner.linear_value_heads,
-            inputs=[
-                layer["core"].reshape((-1, self.runner.linear_value_size)),
-                self.tensors[layer["z"].outputs[0]].reshape(
-                    (-1, self.runner.linear_value_size)
-                ),
-                self.runner.weights[
-                    f"model.language_model.layers.{index}.linear_attn.norm.weight"
-                ].reshape((1, self.runner.linear_value_size)),
-                layer["gated"].reshape((-1, self.runner.linear_value_size)),
-                self.runner.epsilon,
-            ],
-            block_dim=layer["gated_block"],
-            device=self.device,
-        )
-        self._execute_op(layer["output"])
+        self._finish_linear_attention(layer, index)
