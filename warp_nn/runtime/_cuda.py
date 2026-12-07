@@ -691,10 +691,14 @@ def top_k_ordered_key(value: wp.float32, token: wp.int32) -> wp.uint64: ...
                 wa = (bytes & 128u) ? -480.0f : 480.0f;
             if ((bytes & 0x7f00u) == 0x7f00u)
                 wb = (bytes & 0x8000u) ? -480.0f : 480.0f;
+            // Round both scaled weights to BF16 before the existing FP32 FMAs.
+            unsigned rounded;
+            asm ("cvt.rn.bf16x2.f32 %0, %2, %1;"
+                : "=r"(rounded) : "f"(wa * scale), "f"(wb * scale));
             totals[i * 2] = fmaf(__uint_as_float(words[i] << 16),
-                float(wp::bfloat16(wa * scale)), totals[i * 2]);
+                __uint_as_float(rounded << 16), totals[i * 2]);
             totals[i * 2 + 1] = fmaf(__uint_as_float(words[i] & 0xffff0000u),
-                float(wp::bfloat16(wb * scale)), totals[i * 2 + 1]);
+                __uint_as_float(rounded & 0xffff0000u), totals[i * 2 + 1]);
         }
     }
     // Reproduce the tile sum: reduce each contiguous 32-column chunk, then add
