@@ -819,7 +819,8 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError as error:
                 raise APIError("Invalid Content-Length header") from error
-            if length <= 0 or length > 8 * 1024 * 1024:
+            limit = 32 if desktop is None else 8
+            if length <= 0 or length > limit * 1024 * 1024:
                 raise APIError("Invalid request body size")
             request = json.loads(self.rfile.read(length))
             if not isinstance(request, Mapping):

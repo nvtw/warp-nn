@@ -51,6 +51,10 @@ header { min-height: 57px; display: flex; justify-content: space-between; align-
 details { color: var(--muted); margin-bottom: 12px; font-size: 13px; }
 details summary { cursor: pointer; }
 .attachment { display: block; max-width: min(320px,100%); max-height: 220px; object-fit: contain; border-radius: 8px; margin: 4px 0 9px; }
+.image-preview { display: block; max-width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
+#image-dialog { max-width: calc(100vw - 36px); max-height: calc(100vh - 36px); padding: 12px; background: var(--background); color: inherit; border: 1px solid var(--line); border-radius: 12px; }
+#image-dialog::backdrop { background: #000c; }
+#image-dialog img { display: block; max-width: calc(100vw - 64px); max-height: calc(100vh - 104px); object-fit: contain; margin-top: 8px; }
 footer { padding: 8px 24px 13px; }
 .composer { width: min(100%, 730px); margin: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 18px; }
 .composer:focus-within { border-color: #68676e; }
@@ -99,12 +103,17 @@ textarea::placeholder { color: var(--muted); }
     <p id="status" role="status"></p>
   </footer>
 </section>
+<dialog id="image-dialog" aria-label="Enlarged image">
+  <form method="dialog"><button class="control">Close</button></form>
+  <img alt="">
+</dialog>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 const storageKey = "warp-nn-chat-v1";
 let histories = [], current = null, model = "", controller = null, attachments = [];
 let preparingImages = null;
+const pendingFiles = [];
 let desktopTools = [];
 const suppliedKey = new URLSearchParams(location.hash.slice(1)).get("key");
 let sessionKey = suppliedKey;
@@ -211,7 +220,21 @@ function messageView(role, content = "", reasoning = "") {
     image.className = "attachment";
     image.alt = part.name || "Attached image";
     image.src = part.image_url.url;
-    element.append(image);
+    const preview = document.createElement("button");
+    preview.type = "button";
+    preview.className = "image-preview";
+    preview.setAttribute("aria-label", "Enlarge " + image.alt);
+    function enlarge() {
+      const dialog = $("image-dialog");
+      const full = dialog.querySelector("img");
+      full.src = image.src;
+      full.alt = image.alt;
+      dialog.showModal();
+    }
+    preview.ondblclick = enlarge;
+    preview.onclick = event => { if (event.detail === 0) enlarge(); };
+    preview.append(image);
+    element.append(preview);
   }
   const plain = parts.filter(part => part.type === "text").map(part => part.text).join("\n");
   if (role === "user") text.textContent = plain;
@@ -270,12 +293,13 @@ async function prepareImage(file) {
   const image = await createImageBitmap(file);
   const canvas = document.createElement("canvas");
   try {
-    const scale = Math.min(1, Math.sqrt(1280 * 720 / (image.width * image.height)));
-    canvas.width = Math.max(1, Math.floor(image.width * scale));
-    canvas.height = Math.max(1, Math.floor(image.height * scale));
+    if (image.width * image.height > 16_777_216) {
+      throw Error("Choose an image with at most 16,777,216 pixels.");
+    }
+    canvas.width = image.width;
+    canvas.height = image.height;
     const context = canvas.getContext("2d", {alpha: false});
-    context.imageSmoothingQuality = "high";
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0);
     const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
     if (!blob || blob.size > 5 * 1024 * 1024) {
       throw Error("This image is too large to send. Try a smaller image.");
@@ -291,19 +315,23 @@ async function prepareImage(file) {
   }
 }
 async function attachFiles(files) {
-  if (controller || preparingImages) return;
+  if (controller) return;
+  pendingFiles.push(...files);
+  if (preparingImages) return;
   $("clear").disabled = $("attach").disabled = true;
   $("status").textContent = "Preparing images…";
   preparingImages = (async () => {
     try {
-      for (const file of files) {
+      while (pendingFiles.length) {
         if (attachments.length === 4) throw Error("Attach up to four images.");
+        const file = pendingFiles.shift();
         const url = await prepareImage(file);
         attachments.push({type: "image_url", image_url: {url}, name: file.name});
       }
       $("status").textContent = "";
       return true;
     } catch (error) {
+      pendingFiles.length = 0;
       $("status").textContent = error.message || "Unable to attach image.";
       return false;
     } finally {
@@ -350,8 +378,11 @@ $("clear").onclick = () => {
 };
 $("stop").onclick = () => controller?.abort();
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape") controller?.abort();
+  if (event.key === "Escape" && !$("image-dialog").open) controller?.abort();
 });
+$("image-dialog").onclick = event => {
+  if (event.target === $("image-dialog")) $("image-dialog").close();
+};
 $("prompt").addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
@@ -363,7 +394,7 @@ async function modelReply(messages, answer, reply, signal) {
     model, messages, stream: true, enable_thinking: $("think").checked,
     ...(desktopTools.length ? {tools: desktopTools} : {})
   });
-  if (new Blob([body]).size > 8 * 1024 * 1024) {
+  if (new Blob([body]).size > 32 * 1024 * 1024) {
     throw Error("This chat is too large to send. Use fewer images or start a new chat.");
   }
   const response = await fetch("/v1/chat/completions", {
