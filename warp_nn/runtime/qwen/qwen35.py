@@ -1167,24 +1167,7 @@ class Qwen35Runner(AutoregressiveRunner):
         self.sequence_end.assign(np.asarray([positions[-1]], dtype=np.int32))
         logits = self._run(verifier, verifier.attention_partitions)
         self.sequence_length = base + len(inputs)
-        if sample is None:
-            predictions = self.sample_greedy_rows(logits)
-            accepted = next(
-                (
-                    index
-                    for index, draft in enumerate(drafts)
-                    if draft != predictions[index]
-                ),
-                draft_tokens,
-            )
-            correction = int(predictions[accepted])
-        else:
-            for accepted in range(len(inputs)):
-                correction = int(
-                    sample(logits[accepted : accepted + 1], drafts[:accepted])
-                )
-                if accepted == len(drafts) or correction != drafts[accepted]:
-                    break
+        accepted, correction = self._verify_drafts(logits, drafts, sample)
         valid = accepted + 1
 
         target_hidden = verifier.normalized
@@ -1231,24 +1214,7 @@ class Qwen35Runner(AutoregressiveRunner):
         self.sequence_end.assign(np.asarray([positions[-1]], dtype=np.int32))
         logits = self._run(verifier, verifier.attention_partitions)
         self.sequence_length = base + rows
-        if sample is None:
-            predictions = self.sample_greedy_rows(logits)
-            accepted = next(
-                (
-                    index
-                    for index, draft in enumerate(drafts)
-                    if draft != predictions[index]
-                ),
-                len(drafts),
-            )
-            correction = int(predictions[accepted])
-        else:
-            for accepted in range(rows):
-                correction = int(
-                    sample(logits[accepted : accepted + 1], drafts[:accepted])
-                )
-                if accepted == len(drafts) or correction != drafts[accepted]:
-                    break
+        accepted, correction = self._verify_drafts(logits, drafts, sample)
         valid = accepted + 1
 
         if valid < rows:

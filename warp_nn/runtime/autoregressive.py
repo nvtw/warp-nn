@@ -469,6 +469,19 @@ class AutoregressiveRunner:
         """Select one argmax per leading logits row with one bounded transfer."""
         return self._sample_greedy_rows(logits).copy()
 
+    def _verify_drafts(self, logits, drafts, sample):
+        if sample is None:
+            predictions = self.sample_greedy_rows(logits)
+            accepted = next(
+                (i for i, draft in enumerate(drafts) if draft != predictions[i]),
+                len(drafts),
+            )
+            return accepted, int(predictions[accepted])
+        for accepted in range(len(drafts) + 1):
+            token = int(sample(logits[accepted : accepted + 1], drafts[:accepted]))
+            if accepted == len(drafts) or token != drafts[accepted]:
+                return accepted, token
+
     def _sample_greedy_rows(self, logits: wp.array) -> np.ndarray:
         if (
             logits.device != self.device
