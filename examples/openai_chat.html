@@ -325,7 +325,7 @@ $("prompt").addEventListener("keydown", event => {
     $("form").requestSubmit();
   }
 });
-async function modelReply(messages, answer, signal) {
+async function modelReply(messages, answer, reply, signal) {
   const response = await fetch("/v1/chat/completions", {
     method: "POST", headers: {"Content-Type": "application/json", ...authHeaders()}, signal,
     body: JSON.stringify({
@@ -339,7 +339,7 @@ async function modelReply(messages, answer, signal) {
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let pending = "", content = "", reasoning = "", done = false;
+  let pending = "", done = false;
   const calls = [];
   while (true) {
     const chunk = await reader.read();
@@ -354,8 +354,8 @@ async function modelReply(messages, answer, signal) {
       const event = JSON.parse(payload);
       if (event.error) throw Error(event.error.message || "Request failed.");
       const delta = event.choices?.[0]?.delta;
-      content += delta?.content || "";
-      reasoning += delta?.reasoning_content || "";
+      reply.content += delta?.content || "";
+      reply.reasoning_content += delta?.reasoning_content || "";
       for (const call of delta?.tool_calls || []) {
         const item = calls[call.index] ||= {type: "function", function: {name: "", arguments: ""}};
         if (call.id) item.id = call.id;
@@ -363,19 +363,15 @@ async function modelReply(messages, answer, signal) {
         item.function.arguments += call.function?.arguments || "";
       }
     }
-    renderText(answer.text, content);
-    answer.thought.textContent = reasoning;
-    answer.details.hidden = !reasoning;
-    $("status").textContent = content ? "Responding…" : reasoning ? "Thinking…" : "Preparing prompt…";
+    renderText(answer.text, reply.content);
+    answer.thought.textContent = reply.reasoning_content;
+    answer.details.hidden = !reply.reasoning_content;
+    $("status").textContent = reply.content ? "Responding…" : reply.reasoning_content ? "Thinking…" : "Preparing prompt…";
     scrollToEnd();
     if (chunk.done) break;
   }
   if (!done) throw Error("Connection ended before the response completed.");
-  return {
-    role: "assistant", content: content || null,
-    ...(reasoning ? {reasoning_content: reasoning} : {}),
-    ...(calls.length ? {tool_calls: calls} : {})
-  };
+  return calls;
 }
 async function runTool(call, signal) {
   const {name, arguments: raw} = call.function;
@@ -406,6 +402,13 @@ $("form").onsubmit = async event => {
   busy(true);
   $("status").textContent = "Preparing prompt…";
   scrollToEnd();
+  const steps = [];
+  let reply;
+  function saveTurn() {
+    current.messages.push(user, ...steps);
+    if (fresh) histories.unshift(current);
+    persist();
+  }
   try {
     const system = {role: "system", content: desktopTools.length
       ? "You are running locally in Warp-NN. When asked to read an external folder, call request_directory with the exact path to show the user a permission dialog. Ask through that tool automatically. After approval use list_files, read_file, or open_image as appropriate. On denial, report it and stop trying to access that folder."
@@ -413,25 +416,34 @@ $("form").onsubmit = async event => {
     const messages = [system, ...current.messages, user].map(message => ({
       ...message, content: Array.isArray(message.content) ? message.content.map(({name, ...part}) => part) : message.content
     }));
-    const steps = [];
     for (let round = 0; round < 12; round++) {
-      const reply = await modelReply([...messages, ...steps], answer, controller.signal);
-      steps.push(reply);
-      if (!reply.tool_calls?.length) break;
+      reply = {role: "assistant", content: "", reasoning_content: ""};
+      const calls = await modelReply([...messages, ...steps], answer, reply, controller.signal);
+      if (!calls.length) {
+        steps.push(reply);
+        break;
+      }
       if (round === 11) throw Error("Tool call limit reached.");
-      for (const call of reply.tool_calls) steps.push(await runTool(call, controller.signal));
+      const results = [];
+      for (const call of calls) results.push(await runTool(call, controller.signal));
+      steps.push({...reply, content: reply.content || null, tool_calls: calls}, ...results);
       if (reply.content) answer = messageView("assistant");
+      reply = null;
     }
-    current.messages.push(user, ...steps);
-    if (fresh) histories.unshift(current);
     $("status").textContent = "";
-    persist();
+    saveTurn();
   } catch (error) {
-    if (fresh) current = null;
-    $("prompt").value = prompt;
-    attachments = queued;
-    renderAttachments();
-    $("status").textContent = error.name === "AbortError" ? "Stopped." : error.message;
+    if (controller.signal.aborted) {
+      if (reply?.content || reply?.reasoning_content) steps.push(reply);
+      $("status").textContent = "Stopped.";
+      saveTurn();
+    } else {
+      if (fresh) current = null;
+      $("prompt").value = prompt;
+      attachments = queued;
+      renderAttachments();
+      $("status").textContent = error.message;
+    }
   } finally {
     controller = null;
     busy(false);
