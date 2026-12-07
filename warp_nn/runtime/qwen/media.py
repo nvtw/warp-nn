@@ -66,6 +66,18 @@ def _cubic(x: np.ndarray) -> np.ndarray:
     return np.where(absolute <= 1.0, first, np.where(absolute < 2.0, second, 0.0))
 
 
+def _resize_axis(source: np.ndarray, size: int) -> np.ndarray:
+    positions = (np.arange(size, dtype=np.float32) + 0.5) * len(source) / size - 0.5
+    indices = np.floor(positions).astype(np.int64)[:, None] + np.arange(-1, 3)
+    weights = _cubic(positions[:, None] - indices)
+    weights /= weights.sum(axis=1, keepdims=True)
+    indices = np.clip(indices, 0, len(source) - 1)
+    result = source[indices[:, 0]] * weights[:, 0, None, None]
+    for tap in range(1, 4):
+        result += source[indices[:, tap]] * weights[:, tap, None, None]
+    return result
+
+
 def resize_bicubic(image: np.ndarray, height: int, width: int) -> np.ndarray:
     """Resize an HWC RGB image with align_corners=False bicubic sampling."""
     source = np.asarray(image)
@@ -74,21 +86,13 @@ def resize_bicubic(image: np.ndarray, height: int, width: int) -> np.ndarray:
     if height <= 0 or width <= 0:
         raise ValueError("resize dimensions must be positive")
     source = source.astype(np.float32, copy=False)
-    in_h, in_w = source.shape[:2]
-    ys = (np.arange(height, dtype=np.float32) + 0.5) * in_h / height - 0.5
-    xs = (np.arange(width, dtype=np.float32) + 0.5) * in_w / width - 0.5
-    y0 = np.floor(ys).astype(np.int64)
-    x0 = np.floor(xs).astype(np.int64)
-    yi = y0[:, None] + np.arange(-1, 3, dtype=np.int64)[None, :]
-    xi = x0[:, None] + np.arange(-1, 3, dtype=np.int64)[None, :]
-    yw = _cubic(ys[:, None] - yi)
-    xw = _cubic(xs[:, None] - xi)
-    yw /= yw.sum(axis=1, keepdims=True)
-    xw /= xw.sum(axis=1, keepdims=True)
-    yi = np.clip(yi, 0, in_h - 1)
-    xi = np.clip(xi, 0, in_w - 1)
-    rows = np.sum(source[yi] * yw[:, :, None, None], axis=1)
-    return np.sum(rows[:, xi] * xw[None, :, :, None], axis=2).astype(np.float32)
+    if (height, width) == source.shape[:2]:
+        return source.copy()
+    if height != source.shape[0]:
+        source = _resize_axis(source, height)
+    if width != source.shape[1]:
+        source = _resize_axis(source.swapaxes(0, 1), width).swapaxes(0, 1)
+    return source.astype(np.float32, order="C", copy=False)
 
 
 def preprocess_qwen_media(

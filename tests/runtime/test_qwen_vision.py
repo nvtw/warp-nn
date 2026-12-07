@@ -33,10 +33,16 @@ def test_smart_resize_and_bicubic_are_dependency_free():
         100, 200, factor=32, minimum_pixels=1, maximum_pixels=1_000_000
     ) == (96, 192)
     image = np.arange(8 * 12 * 3, dtype=np.uint8).reshape(8, 12, 3)
+    np.testing.assert_array_equal(resize_bicubic(image, 8, 12), image)
     resized = resize_bicubic(image, 16, 20)
     assert resized.shape == (16, 20, 3)
     assert resized.dtype == np.float32
     assert np.isfinite(resized).all()
+    np.testing.assert_allclose(
+        resized[[0, 8, -1], [0, 10, -1], 0],
+        [-4.084875, 150.5685, 6.084875],
+        atol=1e-5,
+    )
 
 
 def test_qwen_patch_order_and_vision_positions():
