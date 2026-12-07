@@ -11,11 +11,13 @@ import warp as wp
 from tests.runtime.test_qwen35 import _write_tiny_qwen35
 from tests.utilities import is_device_available
 from warp_nn.runtime.formats.gguf import GGUFArchive
+from warp_nn.runtime.operators import BidirectionalGQAPlan
 from warp_nn.runtime.qwen.qwen35 import Qwen35Runner
 from warp_nn.runtime.qwen.vision import (
     QwenMultimodalProcessor,
     QwenMultimodalPrompt,
     _gguf_map,
+    _vision_kernels,
     _vision_weight_names,
 )
 from warp_nn.runtime.qwen.media import (
@@ -74,6 +76,55 @@ def test_qwen_patch_order_and_vision_positions():
         [0, 3, 2],
         [0, 3, 3],
     ]
+
+
+def test_qwen4_vision_attention_preserves_frame_boundaries_and_head_width():
+    if not is_device_available("cuda:0"):
+        pytest.skip("CUDA is required for tensor-core attention")
+    device, dtype = "cuda:0", wp.bfloat16
+    frames, tokens, heads, width = 2, 36, 2, 72
+    rng = np.random.default_rng(83)
+    packed = wp.array(
+        rng.normal(size=(frames * tokens, 3 * heads * width)).astype(np.float32),
+        dtype=dtype,
+        device=device,
+    )
+    shape = (frames, heads, tokens, 80)
+    query, key, value = [wp.zeros(shape, dtype=dtype, device=device) for _ in range(3)]
+    _, _, _, _, _, _, split, merge, *_ = _vision_kernels(dtype, heads, width, dtype)
+    launch_shape = (frames * tokens, heads, width)
+    wp.launch(
+        split,
+        dim=launch_shape,
+        inputs=[
+            packed,
+            wp.zeros((frames * tokens, 2), dtype=wp.int64, device=device),
+            wp.ones(width // 4, dtype=wp.float32, device=device),
+            query,
+            key,
+            value,
+        ],
+        device=device,
+    )
+    scale = width**-0.5
+    attention = BidirectionalGQAPlan(query, key, value, scale=scale)
+    output = wp.empty((frames * tokens, heads * width), dtype=dtype, device=device)
+    wp.launch(
+        merge,
+        dim=launch_shape,
+        inputs=[attention.execute(), output],
+        device=device,
+    )
+    q, k, v = np.moveaxis(
+        packed.numpy().astype(np.float32).reshape(frames, tokens, 3, heads, width),
+        (2, 3),
+        (0, 2),
+    )
+    scores = (q @ k.swapaxes(-2, -1)) * scale
+    probabilities = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    expected = (probabilities / probabilities.sum(axis=-1, keepdims=True)) @ v
+    expected = expected.swapaxes(1, 2).reshape(output.shape)
+    np.testing.assert_allclose(output.numpy().astype(np.float32), expected, atol=0.008)
 
 
 class _Tokenizer:

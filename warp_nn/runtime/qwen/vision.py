@@ -16,7 +16,7 @@ import warp as wp
 from ..formats.gguf import GGUFArchive
 from ..autoregressive import PromptCancelled
 from ..kernels import _cast_kernel_for_dtypes, _set_sequence_end
-from ..operators import Operation, execute_operations, plan_linear
+from ..operators import BidirectionalGQAPlan, Operation, execute_operations, plan_linear
 from ..weights import MappedWeightArchive
 from ..formats.safetensors import SafeTensorArchive
 from .media import VisionInput, preprocess_qwen_media, qwen_vision_positions
@@ -216,11 +216,12 @@ def _vision_kernels(dtype: type, heads: int, head_size: int, parameter_dtype: ty
         packed: wp.array2d(dtype=DTYPE),
         positions: wp.array2d[wp.int64],
         inverse_frequency: wp.array1d[wp.float32],
-        query: wp.array3d(dtype=DTYPE),
-        key: wp.array3d(dtype=DTYPE),
-        value: wp.array3d(dtype=DTYPE),
+        query: wp.array4d(dtype=DTYPE),
+        key: wp.array4d(dtype=DTYPE),
+        value: wp.array4d(dtype=DTYPE),
     ):
         token, head, column = wp.tid()
+        frame, frame_token = token / query.shape[2], token % query.shape[2]
         offset = head * HEAD_SIZE + column
         half = HEAD_SIZE / 2
         frequency_column = column % half
@@ -231,7 +232,7 @@ def _vision_kernels(dtype: type, heads: int, head_size: int, parameter_dtype: ty
         partner_column = column + half if column < half else column - half
         sign = wp.float32(-1.0) if column < half else wp.float32(1.0)
         partner = head * HEAD_SIZE + partner_column
-        query[token, head, column] = DTYPE(
+        query[frame, head, frame_token, column] = DTYPE(
             wp.float32(packed[token, offset]) * cosine
             + sign * wp.float32(packed[token, partner]) * sine
         )
@@ -239,70 +240,20 @@ def _vision_kernels(dtype: type, heads: int, head_size: int, parameter_dtype: ty
             HEADS * HEAD_SIZE + offset,
             HEADS * HEAD_SIZE + partner,
         )
-        key[token, head, column] = DTYPE(
+        key[frame, head, frame_token, column] = DTYPE(
             wp.float32(packed[token, key_offset]) * cosine
             + sign * wp.float32(packed[token, key_partner]) * sine
         )
-        value[token, head, column] = packed[token, 2 * HEADS * HEAD_SIZE + offset]
-
-    @wp.func
-    def dot(left: DTYPE, right: DTYPE):
-        return wp.float32(left) * wp.float32(right)
-
-    @wp.func
-    def update(
-        total: wp.float32,
-        current: DTYPE,
-        old_scale: wp.float32,
-        probability: wp.float32,
-    ):
-        return total * old_scale + wp.float32(current) * probability
-
-    @wp.func
-    def normalize(total: wp.float32, denominator: wp.float32):
-        return total / denominator
+        value[frame, head, frame_token, column] = packed[
+            token, 2 * HEADS * HEAD_SIZE + offset
+        ]
 
     @wp.kernel(enable_backward=False, module="unique")
-    def packed_attention(
-        query: wp.array3d(dtype=DTYPE),
-        key: wp.array3d(dtype=DTYPE),
-        value: wp.array3d(dtype=DTYPE),
-        segments: wp.array1d[wp.int32],
-        output: wp.array3d(dtype=DTYPE),
-        scale: wp.float32,
-    ):
-        item = wp.tid()
-        token, head = item % query.shape[0], item / query.shape[0]
-        segment = segments[token]
-        q = wp.tile_load(query[token, head], shape=(HEAD_SIZE,))
-        accumulator = wp.tile_zeros(shape=(HEAD_SIZE,), dtype=wp.float32)
-        maximum, denominator = wp.float32(-3.402823466e38), wp.float32(0.0)
-        for source in range(query.shape[0]):
-            if segments[source] == segment:
-                k = wp.tile_load(key[source, head], shape=(HEAD_SIZE,))
-                score = wp.tile_extract(wp.tile_sum(wp.tile_map(dot, q, k)), 0) * scale
-                new_maximum = wp.max(maximum, score)
-                old_scale, probability = (
-                    wp.exp(maximum - new_maximum),
-                    wp.exp(score - new_maximum),
-                )
-                denominator = denominator * old_scale + probability
-                v = wp.tile_load(value[source, head], shape=(HEAD_SIZE,))
-                accumulator = wp.tile_map(
-                    update, accumulator, v, old_scale, probability
-                )
-                maximum = new_maximum
-        wp.tile_store(
-            output[token, head],
-            wp.tile_astype(
-                wp.tile_map(normalize, accumulator, denominator), dtype=DTYPE
-            ),
-        )
-
-    @wp.kernel(enable_backward=False, module="unique")
-    def merge_heads(x: wp.array3d(dtype=DTYPE), output: wp.array2d(dtype=DTYPE)):
+    def merge_heads(x: wp.array4d(dtype=DTYPE), output: wp.array2d(dtype=DTYPE)):
         token, head, column = wp.tid()
-        output[token, head * HEAD_SIZE + column] = x[token, head, column]
+        output[token, head * HEAD_SIZE + column] = x[
+            token / x.shape[2], head, token % x.shape[2], column
+        ]
 
     @wp.kernel(enable_backward=False, module="unique")
     def bias_residual(
@@ -353,7 +304,6 @@ def _vision_kernels(dtype: type, heads: int, head_size: int, parameter_dtype: ty
         layer_norm,
         add_bias,
         split_qkv_rotary,
-        packed_attention,
         merge_heads,
         bias_residual,
         bias_gelu,
@@ -380,7 +330,6 @@ class _VisionPlan:
         self.shapes = {name: tuple(value.shape) for name, value in self.tensors.items()}
         self.patches = wp.empty((self.rows, 1536), dtype=self.dtype, device=self.device)
         self.positions = wp.empty((self.rows, 2), dtype=wp.int64, device=self.device)
-        self.segments = wp.empty(self.rows, dtype=wp.int32, device=self.device)
         self.tensors["patches"], self.shapes["patches"] = (
             self.patches,
             self.patches.shape,
@@ -394,12 +343,17 @@ class _VisionPlan:
         self.qkv = wp.empty(
             (self.rows, hidden * 3), dtype=self.dtype, device=self.device
         )
-        self.query = wp.empty(
-            (self.rows, heads, head_size), dtype=self.dtype, device=self.device
+        self.attention_launch_shape = (self.rows, heads, head_size)
+        # Zero padding aligns head widths such as Qwen4's 72 to tensor-core tiles.
+        # Keep the original attention scale and project only the real channels.
+        width = (head_size + 15) // 16 * 16
+        shape = (t, heads, grid_h * grid_w, width)
+        self.query = wp.zeros(shape, dtype=self.dtype, device=self.device)
+        self.key = wp.zeros_like(self.query)
+        self.value = wp.zeros_like(self.query)
+        self.attention = BidirectionalGQAPlan(
+            self.query, self.key, self.value, scale=encoder.attention_scale
         )
-        self.key = wp.empty_like(self.query)
-        self.value = wp.empty_like(self.query)
-        self.attention = wp.empty_like(self.query)
         self.merged_heads = wp.empty(
             (self.rows, hidden), dtype=self.dtype, device=self.device
         )
@@ -499,7 +453,6 @@ class _VisionPlan:
             layer_norm,
             add_bias,
             split_qkv,
-            attention,
             merge_heads,
             bias_residual,
             bias_gelu,
@@ -547,7 +500,7 @@ class _VisionPlan:
             )
             wp.launch(
                 split_qkv,
-                dim=self.query.shape,
+                dim=self.attention_launch_shape,
                 inputs=[
                     self.qkv,
                     self.positions,
@@ -558,24 +511,10 @@ class _VisionPlan:
                 ],
                 device=self.device,
             )
-            wp.launch_tiled(
-                attention,
-                dim=self.rows * self.encoder.heads,
-                inputs=[
-                    self.query,
-                    self.key,
-                    self.value,
-                    self.segments,
-                    self.attention,
-                    self.encoder.attention_scale,
-                ],
-                block_dim=128,
-                device=self.device,
-            )
             wp.launch(
                 merge_heads,
-                dim=self.query.shape,
-                inputs=[self.attention, self.merged_heads],
+                dim=self.attention_launch_shape,
+                inputs=[self.attention.execute(), self.merged_heads],
                 device=self.device,
             )
             self._execute_op(projection)
@@ -676,10 +615,6 @@ class _VisionPlan:
         self.patches.assign(media.patches)
         positions = qwen_vision_positions(self.grid_thw)
         self.positions.assign(positions[:, 1:])
-        frame_tokens = self.grid_thw[1] * self.grid_thw[2]
-        self.segments.assign(
-            np.repeat(np.arange(self.grid_thw[0], dtype=np.int32), frame_tokens)
-        )
 
 
 class QwenVisionEncoder:
