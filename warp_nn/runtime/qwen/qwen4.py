@@ -5,6 +5,7 @@
 
 import json
 import weakref
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -687,7 +688,12 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
                 inputs=[self.sequence_end, self.sequence_length - 1],
                 device=self.device,
             )
-            plan.restore_prefix(len(token_ids))
+            rows = len(token_ids)
+            super()._run(
+                plan,
+                ("restore_prefix", rows),
+                execute=partial(plan.restore_prefix, rows),
+            )
         self._remember(token_ids)
 
     def _verification_plan(self, rows):

@@ -499,16 +499,19 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
     dflash.prefill(prefix)
     sequential = np.concatenate([dflash.decode(token).numpy() for token in block])
     np.testing.assert_array_equal(verified, sequential)
-    dflash.prefill(prefix)
-    proposed, accepted = dflash.decode_dflash(7, sample=lambda *_: vocab - 1)
-    assert accepted == 0 and proposed == [vocab - 1]
-    assert dflash.sequence_length == dflash.dflash.sequence_length == len(prefix) + 1
-    speculative = dflash.decode(proposed[0]).numpy()
-    runner.prefill(prefix)
-    runner.decode(7)
-    np.testing.assert_allclose(
-        speculative, runner.decode(proposed[0]).numpy(), atol=2e-3, rtol=5e-2
-    )
+    for cached_prefix in (prefix, [*prefix, 9], [*prefix, 10]):
+        dflash.prefill(cached_prefix)
+        proposed, accepted = dflash.decode_dflash(7, sample=lambda *_: vocab - 1)
+        assert accepted == 0 and proposed == [vocab - 1]
+        assert (
+            dflash.sequence_length
+            == dflash.dflash.sequence_length
+            == len(cached_prefix) + 1
+        )
+        speculative = dflash.decode(proposed[0]).numpy()
+        dflash.prefill(cached_prefix)
+        dflash.decode(7)
+        np.testing.assert_array_equal(speculative, dflash.decode(proposed[0]).numpy())
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

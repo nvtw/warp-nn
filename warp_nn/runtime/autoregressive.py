@@ -183,7 +183,9 @@ class AutoregressiveRunner:
         self.sequence_length = 0
         self.rope_delta = 0
 
-    def _run(self, plan, graph_key=None) -> wp.array:
+    def _run(self, plan, graph_key=None, *, execute=None) -> wp.array | None:
+        if execute is None:
+            execute = plan.execute
         if self.device.is_cuda:
             if not hasattr(plan, "graphs"):
                 plan.graphs = {}
@@ -195,20 +197,20 @@ class AutoregressiveRunner:
                 if graph_key not in ready_keys:
                     ready_keys.add(graph_key)
                     plan._capture_ready_keys = ready_keys
-                    return plan.execute()
+                    return execute()
             if graph_entry is None and not getattr(plan, "_capture_ready", True):
                 plan._capture_ready = True
-                return plan.execute()
+                return execute()
             if graph_entry is None and (
                 getattr(plan, "_capture_disabled", False)
                 or self.device.free_memory < getattr(plan, "_owned_storage_bytes", 0)
             ):
                 plan._capture_disabled = True
-                return plan.execute()
+                return execute()
             if graph_entry is None:
                 wp.capture_begin(device=self.device)
                 try:
-                    outputs = plan.execute()
+                    outputs = execute()
                     graph_entry = (
                         wp.capture_end(device=self.device),
                         outputs,
@@ -219,7 +221,7 @@ class AutoregressiveRunner:
                     raise
             wp.capture_launch(graph_entry[0])
             return graph_entry[1]
-        return plan.execute()
+        return execute()
 
     def _stage_embedding_overrides(
         self, plan, embeddings, positions, token_offset: int
