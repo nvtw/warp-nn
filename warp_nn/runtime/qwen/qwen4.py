@@ -379,6 +379,13 @@ class Qwen4Runner(AutoregressiveRunner):
         self._decode_plan = _Qwen4Plan(self, 1)
         self._chunk_plan = _Qwen4Plan(self, self.prefill_chunk_size)
         self._initialize_sampling()
+        reserve = max(4 << 30, self._lazy_plan_allocation_bound())
+        for table in self.ngram_tables.values():
+            if (
+                table.scale is not None
+                and table.nbytes + reserve <= self.device.free_memory
+            ):
+                table.make_resident(archive)
         self.reset()
 
     def reset(self):
@@ -402,8 +409,12 @@ class Qwen4Runner(AutoregressiveRunner):
 
     def _stage_ngram(self, plan, token_ids):
         for index, table in self.ngram_tables.items():
-            features = table.gather(token_ids, history=self._recent_tokens)
-            wp.copy(plan.ngram_inputs[index], cast_weight(features, self.dtype))
+            output = plan.ngram_inputs[index]
+            if output.dtype == wp.bfloat16:
+                table.gather(token_ids, history=self._recent_tokens, output=output)
+            else:
+                features = table.gather(token_ids, history=self._recent_tokens)
+                wp.copy(output, cast_weight(features, output.dtype))
 
     def _remember(self, token_ids):
         if self._ngram_context:

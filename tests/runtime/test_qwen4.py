@@ -778,6 +778,16 @@ def test_ngram_gather_reads_only_selected_rows_from_shards(tmp_path, fp8):
     )
     actual = table.gather([1, 3, 3, 0]).numpy().astype(np.float32)
     np.testing.assert_array_equal(actual, values[[1, 2, 0, 3]] * (2.0 if fp8 else 1.0))
+    if fp8 and wp.is_cuda_available():
+        archive = SafeTensorArchive(checkpoint)
+        device = "cuda:0"
+        resident = QwenNGramEmbedding(
+            archive, prefix, shards=2, eos_token_id=0, device=device
+        )
+        resident.make_resident(archive)
+        output = wp.empty(actual.shape, dtype=wp.bfloat16, device=device)
+        assert resident.gather([1, 3, 3, 0], output=output) is output
+        np.testing.assert_array_equal(output.numpy().astype(np.float32), actual)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

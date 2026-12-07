@@ -1,14 +1,29 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-side row addressing for Qwen n-gram embedding tables."""
+"""Row addressing and lookup for Qwen n-gram embedding tables."""
 
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import warp as wp
 
-from warp_nn.runtime.kernels import _dequantize_e4m3_kernel
+from warp_nn.runtime.kernels import _decode_e4m3, _dequantize_e4m3_kernel
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _gather_fp8_rows(
+    table: wp.array2d[wp.uint8],
+    indices: wp.array2d[wp.int64],
+    scale: wp.array1d[Any],
+    output: wp.array2d[Any],
+):
+    row, column = wp.tid()
+    width = table.shape[1]
+    index = indices[row, column // width]
+    value = _decode_e4m3(table[index, column % width])
+    output[row, column] = output.dtype(value * wp.float32(scale[0]))
 
 
 class QwenNGramIndex:
@@ -62,7 +77,7 @@ class QwenNGramIndex:
 
 
 class QwenNGramEmbedding:
-    """Gather n-gram embeddings from host-mapped checkpoint shards."""
+    """Gather n-gram embeddings from host mappings or a resident FP8 table."""
 
     def __init__(self, archive, prefix: str, *, shards: int, eos_token_id: int, device):
         names = [
@@ -80,9 +95,10 @@ class QwenNGramEmbedding:
         if shards < 1:
             raise ValueError("Qwen n-gram embedding requires at least one table shard")
         table = prefix + "ngram_embedding."
-        metadata = [
-            archive.metadata(f"{table}shard_{index}.weight") for index in range(shards)
-        ]
+        self.shard_names = tuple(
+            f"{table}shard_{index}.weight" for index in range(shards)
+        )
+        metadata = [archive.metadata(name) for name in self.shard_names]
         self.format = metadata[0].format
         if self.format not in ("BF16", "F8_E4M3"):
             raise TypeError(f"Unsupported Qwen n-gram embedding format {self.format}")
@@ -103,6 +119,8 @@ class QwenNGramEmbedding:
             raise ValueError("Qwen n-gram head ranges exceed the embedding table")
         self.device = wp.get_device(device)
         self.scale = None
+        self.resident = None
+        self.nbytes = sum(entry.nbytes for entry in metadata)
         if self.format == "F8_E4M3":
             scale_name = table + "weight_scale"
             self.scale = archive.load(self.device, [scale_name])[scale_name].flatten()
@@ -120,21 +138,73 @@ class QwenNGramEmbedding:
             for entry in metadata
         )
 
+    def make_resident(self, archive):
+        """Upload the official FP8 table without expanding it to BF16."""
+        if self.resident is not None:
+            return
+        if self.scale is None or not self.device.is_cuda:
+            raise ValueError("Resident n-gram tables require FP8 and CUDA")
+        table = wp.empty(
+            (self.rows_per_shard * len(self.shard_names), self.width),
+            dtype=wp.uint8,
+            device=self.device,
+        )
+        archive.load_into(
+            {
+                name: table[
+                    index * self.rows_per_shard : (index + 1) * self.rows_per_shard
+                ]
+                for index, name in enumerate(self.shard_names)
+            }
+        )
+        self.resident = table
+        self.tables = ()
+
     def gather(
-        self, token_ids: Sequence[int], *, history: Sequence[int] = ()
+        self, token_ids: Sequence[int], *, history: Sequence[int] = (), output=None
     ) -> wp.array:
-        """Upload only the rows referenced by the current prefill or decode."""
+        """Gather the rows referenced by this token chunk."""
         rows = self.index.rows(token_ids, history=history)
+        shape = (len(token_ids), rows.shape[1] * self.width)
+        if output is not None and (
+            output.shape != shape
+            or output.device != self.device
+            or output.dtype != wp.bfloat16
+        ):
+            raise ValueError(
+                "Qwen n-gram output must match the BF16 token rows and device"
+            )
+        if self.resident is not None:
+            if output is None:
+                output = wp.empty(shape, dtype=wp.bfloat16, device=self.device)
+            indices = wp.array(rows, device=self.device)
+            wp.launch(
+                _gather_fp8_rows,
+                shape,
+                inputs=[self.resident, indices, self.scale, output],
+                device=self.device,
+            )
+            return output
         shard_ids, local_rows = np.divmod(rows, self.rows_per_shard)
         payload = np.empty((*rows.shape, self.width), dtype=self.storage_dtype)
-        for shard in np.unique(shard_ids):
-            selected = shard_ids == shard
-            payload[selected] = self.tables[shard][local_rows[selected]]
-        shape = (len(token_ids), rows.shape[1] * self.width)
+        if len(token_ids) == 1:
+            for column, (shard, local_row) in enumerate(
+                zip(shard_ids[0], local_rows[0])
+            ):
+                payload[0, column] = self.tables[shard][local_row]
+        else:
+            for shard in np.unique(shard_ids):
+                selected = shard_ids == shard
+                payload[selected] = self.tables[shard][local_rows[selected]]
         packed = wp.array(payload.reshape(shape), device=self.device)
         if self.scale is None:
-            return packed.view(wp.bfloat16)
-        output = wp.empty(shape, dtype=wp.bfloat16, device=self.device)
+            values = packed.view(wp.bfloat16)
+            if output is None:
+                return values
+            wp.copy(output, values)
+            return output
+        if output is None:
+            output = wp.empty(shape, dtype=wp.bfloat16, device=self.device)
         wp.launch(
             _dequantize_e4m3_kernel,
             output.size,
