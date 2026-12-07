@@ -321,22 +321,24 @@ async function attachFiles(files) {
   $("clear").disabled = $("attach").disabled = true;
   $("status").textContent = "Preparing images…";
   preparingImages = (async () => {
-    try {
-      while (pendingFiles.length) {
-        if (attachments.length === 4) throw Error("Attach up to four images.");
-        const file = pendingFiles.shift();
+    const skipped = [];
+    while (pendingFiles.length) {
+      if (attachments.length === 4) {
+        skipped.push(`Skipped ${pendingFiles.length} more. Up to four images per message.`);
+        pendingFiles.length = 0;
+        break;
+      }
+      const file = pendingFiles.shift();
+      try {
         const url = await prepareImage(file);
         attachments.push({type: "image_url", image_url: {url}, name: file.name});
+      } catch (error) {
+        skipped.push(`${file.name} was skipped. ${error.message || "Unable to read the image."}`);
       }
-      $("status").textContent = "";
-      return true;
-    } catch (error) {
-      pendingFiles.length = 0;
-      $("status").textContent = error.message || "Unable to attach image.";
-      return false;
-    } finally {
-      renderAttachments();
     }
+    renderAttachments();
+    $("status").textContent = skipped.join(" ");
+    return skipped.length === 0;
   })();
   await preparingImages;
   preparingImages = null;
