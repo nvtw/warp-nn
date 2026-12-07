@@ -18,6 +18,7 @@ from warp_nn.runtime.operators import (
     LinearPlan,
     _allocate_partitioned_gqa,
     resolve_rope_parameters,
+    reuse_operation_outputs,
     rotary_cache_values,
 )
 from warp_nn.runtime.qwen.decoder import QwenDecoderPlan
@@ -66,6 +67,7 @@ class _Qwen4Plan(QwenDecoderPlan):
         self.shapes = {name: weight.shape for name, weight in self.tensors.items()}
         self.ngram_inputs = {}
         self.layers = []
+        self._layer_buffer_pool = {"attention": {}, "residual": {}, "experts": {}}
         config = runner.config
         selector = None
         self.active_groups = None
@@ -99,6 +101,7 @@ class _Qwen4Plan(QwenDecoderPlan):
         common = dict(
             groups=runner.groups, epsilon=runner.epsilon, cublas=runner.cublas
         )
+        mixer_options = dict(common, scratch=self._layer_buffer_pool["residual"])
         for index, kind in enumerate(config["layer_types"]):
             prefix = f"{_TEXT}layers.{index}."
             layer = {"kind": kind}
@@ -123,7 +126,7 @@ class _Qwen4Plan(QwenDecoderPlan):
                 self.residual,
                 runner.weights,
                 prefix + "attn_hyper_connection.",
-                **common,
+                **mixer_options,
             )
             layer["attention_mix"] = attention_mix
             name = f"layer.{index}.mixed"
@@ -153,11 +156,14 @@ class _Qwen4Plan(QwenDecoderPlan):
                         runner.epsilon,
                         cublas=runner.cublas,
                     )
+            reuse_operation_outputs(
+                layer, self.tensors, self._layer_buffer_pool["attention"]
+            )
             mlp_mix = Qwen4GatedResidual(
                 self.residual,
                 runner.weights,
                 prefix + "mlp_hyper_connection.",
-                **common,
+                **mixer_options,
             )
             layer["mlp_mix"] = mlp_mix
             layer["experts"] = QwenMoEPlan(
@@ -168,10 +174,14 @@ class _Qwen4Plan(QwenDecoderPlan):
                 normalize=config.get("norm_topk_prob", True),
                 block_shape=runner.block_shape,
                 cublas=runner.cublas,
+                scratch=self._layer_buffer_pool["experts"],
             )
             self.layers.append(layer)
         self.final_mix = Qwen4GatedResidual(
-            self.residual, runner.weights, _TEXT + "hyper_connection_mixer.", **common
+            self.residual,
+            runner.weights,
+            _TEXT + "hyper_connection_mixer.",
+            **mixer_options,
         )
         self.output_head = LinearPlan(
             self.final_mix.mixed[-1:],

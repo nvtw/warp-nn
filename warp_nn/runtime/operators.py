@@ -132,7 +132,9 @@ def _allocate_partitioned_gqa(
     if rows_per_group is None:
         rows_per_group = 1 if indexed else default_rows
     if indexed and rows_per_group != 1:
-        raise ValueError("Indexed attention needs a separate key selection per query row")
+        raise ValueError(
+            "Indexed attention needs a separate key selection per query row"
+        )
     if heads_per_group is None:
         heads_per_group = default_heads
     block_dim, partitions, kernels = _get_partitioned_gqa_attention_kernels(
@@ -3860,7 +3862,7 @@ def _fused_swiglu_kernel(dtype):
 class FusedSwiGLUPlan:
     """Apply SwiGLU to a gate/value pair concatenated along the last axis."""
 
-    def __init__(self, x):
+    def __init__(self, x, *, output=None):
         if (
             x.ndim != 3
             or x.shape[2] % 2
@@ -3870,9 +3872,14 @@ class FusedSwiGLUPlan:
                 "fused SwiGLU requires a rank-three even-width float tensor"
             )
         self.input = x
-        self.output = wp.empty(
-            (*x.shape[:2], x.shape[2] // 2), dtype=x.dtype, device=x.device
-        )
+        shape = (*x.shape[:2], x.shape[2] // 2)
+        if output is None:
+            output = wp.empty(shape, dtype=x.dtype, device=x.device)
+        elif (output.shape, output.dtype, output.device) != (shape, x.dtype, x.device):
+            raise ValueError(
+                "fused SwiGLU output must match the activation shape, dtype, and device"
+            )
+        self.output = output
 
     def execute(self):
         wp.launch(

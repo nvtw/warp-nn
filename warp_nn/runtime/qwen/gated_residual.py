@@ -14,6 +14,7 @@ from warp_nn.runtime.operators import (
     execute_operations,
     plan_linear,
     plan_rms_norm,
+    reuse_operation_outputs,
 )
 
 
@@ -65,7 +66,9 @@ def _inject_residual(
 class Qwen4GatedResidual:
     """Plan one Qwen4 residual mixer over fixed-shape activation buffers."""
 
-    def __init__(self, residual, weights, prefix, *, groups, epsilon, cublas=None):
+    def __init__(
+        self, residual, weights, prefix, *, groups, epsilon, cublas=None, scratch=None
+    ):
         rows, channels = residual.shape
         if groups < 1 or channels % groups:
             raise ValueError("Qwen4 residual groups must divide the activation width")
@@ -108,6 +111,14 @@ class Qwen4GatedResidual:
             )
         if inject_weight is not None and self.shapes["inject_logits"] != (rows, groups):
             raise ValueError("Qwen4 residual injection needs one weight per group")
+        if scratch is not None:
+            ops = (*self.project_input, *self.project_gates)
+            reuse_operation_outputs(
+                {op.outputs[0]: op for op in ops}, self.tensors, scratch
+            )
+            self.mixed = scratch.setdefault(
+                ("mixed", self.mixed.shape, self.mixed.dtype), self.mixed
+            )
 
     def mix(self):
         execute_operations(self.project_input, self.tensors, self.shapes, self.device)

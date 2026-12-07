@@ -305,9 +305,19 @@ class QwenMoEPlan:
         normalize=True,
         block_shape=None,
         cublas=None,
+        scratch=None,
     ):
         self.device = x.device
         rows, hidden = x.shape
+
+        def buffer(name, shape, dtype=x.dtype):
+            if scratch is None:
+                return wp.empty(shape, dtype=dtype, device=x.device)
+            key = (name, shape, dtype)
+            if key not in scratch:
+                scratch[key] = wp.empty(shape, dtype=dtype, device=x.device)
+            return scratch[key]
+
         self.input_rows = x.reshape((rows, 1, hidden))
         self.router = LinearPlan(x, weights[prefix + "gate.weight"], cublas=cublas)
         experts = self.router.output.shape[1]
@@ -315,10 +325,8 @@ class QwenMoEPlan:
         if not 0 < top_k <= experts:
             raise ValueError("Qwen MoE top_k exceeds the number of experts")
         self.route = _get_router(x.dtype, self.router_width, normalize)
-        self.indices = wp.empty((rows, top_k), dtype=wp.int32, device=x.device)
-        self.probabilities = wp.empty(
-            self.indices.shape, dtype=wp.float32, device=x.device
-        )
+        self.indices = buffer("indices", (rows, top_k), wp.int32)
+        self.probabilities = buffer("probabilities", self.indices.shape, wp.float32)
 
         self.up = weights[prefix + "experts.gate_up_proj"]
         self.down = weights[prefix + "experts.down_proj"]
@@ -367,20 +375,18 @@ class QwenMoEPlan:
             or all(block % min(64, block) == 0 for block in block_shape)
         )
         if self.grouped:
-            self.counts = wp.empty(experts, dtype=wp.int32, device=x.device)
-            self.routes = wp.empty((experts, rows), dtype=wp.int32, device=x.device)
+            self.counts = buffer("counts", (experts,), wp.int32)
+            self.routes = buffer("routes", (experts, rows), wp.int32)
             self.tile_out, self.project = _get_grouped_expert_projection(
                 x.dtype, block_shape
             )
         else:
             self.tile_out, self.project = _get_expert_projection(x.dtype, block_shape)
-        self.up_output = wp.empty(
-            (rows, top_k, 2 * intermediate), dtype=x.dtype, device=x.device
+        self.up_output = buffer("up", (rows, top_k, 2 * intermediate))
+        self.activation = FusedSwiGLUPlan(
+            self.up_output, output=buffer("activation", (rows, top_k, intermediate))
         )
-        self.activation = FusedSwiGLUPlan(self.up_output)
-        self.down_output = wp.empty(
-            (rows, top_k, hidden), dtype=x.dtype, device=x.device
-        )
+        self.down_output = buffer("down", (rows, top_k, hidden))
 
         self.shared_gate = LinearPlan(
             x, weights[prefix + "shared_expert_gate.weight"], cublas=cublas
@@ -396,7 +402,7 @@ class QwenMoEPlan:
             weights[prefix + "shared_expert.down_proj.weight"],
             cublas=cublas,
         )
-        self.output = wp.empty_like(x)
+        self.output = buffer("output", x.shape)
 
     def _project(self, x, weights, scales, output):
         tiles = (output.shape[2] + self.tile_out - 1) // self.tile_out

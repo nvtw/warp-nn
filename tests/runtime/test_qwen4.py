@@ -248,6 +248,10 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
     )
     runner = create_text_runner(tmp_path, cache_capacity=16, prefill_chunk_size=8)
     assert isinstance(runner, Qwen4Runner)
+    plan = runner._chunk_plan
+    first, second = plan.layers
+    assert first["attention_mix"].mixed.ptr == plan.final_mix.mixed.ptr
+    assert first["experts"].down_output.ptr == second["experts"].down_output.ptr
     tokens = [1, 4, 2, 7, 0, 5, 9, 3]
     expected = runner.prefill(tokens).numpy().copy()
     assert expected.shape == (1, 1, vocab)
