@@ -307,8 +307,9 @@ def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+@pytest.mark.parametrize("linear_head", [8, 32])
 def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, linear_head
 ):
     rng = np.random.default_rng(62)
     hidden, head, rank, groups, vocab, experts = 32, 32, 8, 2, 24, 3
@@ -324,8 +325,8 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
         "head_dim": head,
         "linear_num_key_heads": 1,
         "linear_num_value_heads": 1,
-        "linear_key_head_dim": head,
-        "linear_value_head_dim": head,
+        "linear_key_head_dim": linear_head,
+        "linear_value_head_dim": linear_head,
         "linear_conv_kernel_dim": 3,
         "output_gate_type": "sigmoid",
         "indexer_compress_ratio": 2,
@@ -396,13 +397,13 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
     add(
         text + "layers.0.linear_attn.",
         {
-            "in_proj_qkv.weight": (head * 3, hidden),
-            "in_proj_z.weight": (head, hidden),
+            "in_proj_qkv.weight": (linear_head * 3, hidden),
+            "in_proj_z.weight": (linear_head, hidden),
             "in_proj_a.weight": (1, hidden),
             "in_proj_b.weight": (1, hidden),
-            "conv1d.weight": (head * 3, 1, 3),
-            "norm.weight": (head,),
-            "out_proj.weight": (hidden, head),
+            "conv1d.weight": (linear_head * 3, 1, 3),
+            "norm.weight": (linear_head,),
+            "out_proj.weight": (hidden, linear_head),
             "A_log": (1,),
             "dt_bias": (1,),
         },
@@ -576,7 +577,8 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
     dflash.prefill(prefix)
     block = [7, 5, 6, 8]
     verifier = dflash._verification_plan(4)
-    assert any("ab" in layer for layer in verifier.layers)
+    assert verifier.layers[0]["packed_qkv"] is (linear_head == 8)
+    assert ("ab" in verifier.layers[0]) is (linear_head == 32)
     verified = dflash._verify_rows(verifier, block).numpy()
     dflash.prefill(prefix)
     sequential = np.concatenate([dflash.decode(token).numpy() for token in block])

@@ -541,14 +541,25 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
             if kind == "linear_attention":
                 if self.dflash_target_layers:
                     attn = prefix + "linear_attn."
+                    qkv_name = attn + "in_proj_qkv.weight"
                     a_name = attn + "in_proj_a.weight"
                     b_name = attn + "in_proj_b.weight"
-                    a, b = self.weights[a_name], self.weights[b_name]
+                    qkv, a, b = (
+                        self.weights[name] for name in (qkv_name, a_name, b_name)
+                    )
                     if a.shape == b.shape and a.dtype == b.dtype:
                         heads, hidden = a.shape
-                        gates = wp.empty(
-                            (2 * heads, hidden), dtype=a.dtype, device=self.device
+                        qkv_rows = (
+                            qkv.shape[0]
+                            if qkv.shape[1] == hidden and qkv.dtype == a.dtype
+                            else 0
                         )
+                        combined = wp.empty(
+                            (qkv_rows + 2 * heads, hidden),
+                            dtype=a.dtype,
+                            device=self.device,
+                        )
+                        gates = combined[qkv_rows:]
                         wp.copy(gates[:heads], a)
                         wp.copy(gates[heads:], b)
                         self.weights.update(
@@ -558,6 +569,10 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
                                 attn + "in_proj_ab.weight": gates,
                             }
                         )
+                        if qkv_rows:
+                            wp.copy(combined[:qkv_rows], qkv)
+                            self.weights[qkv_name] = combined[:qkv_rows]
+                            self.weights[attn + "in_proj_qkv_ab.weight"] = combined
                 conv_width = (
                     2 * self.linear_key_heads * self.linear_key_size
                     + self.linear_value_heads * self.linear_value_size

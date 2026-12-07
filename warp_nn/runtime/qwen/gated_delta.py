@@ -24,7 +24,7 @@ class QwenGatedDeltaPlan:
     def _restore_linear_prefix(self, layer, index, rows):
         state = self.runner.recurrent_states[index]
         wp.copy(state, layer["state_history"][rows - 1])
-        qkv = self.tensors[layer["qkv"].outputs[0]][:rows]
+        qkv = self._convolution_input(layer)[:rows]
         wp.launch(
             _update_conv_rows_state_kernel,
             dim=qkv.shape[1],
@@ -43,39 +43,43 @@ class QwenGatedDeltaPlan:
     ) -> None:
         attn = prefix + "linear_attn."
         projection_q8_cache = {}
+        heads = self.runner.linear_value_heads
+        qk_heads = 2 * self.runner.linear_key_heads
+        key_size = self.runner.linear_key_size
+        qk_width = qk_heads * key_size
+        conv_dim = qk_width + heads * self.runner.linear_value_size
+        packed_weight = attn + "in_proj_qkv_ab.weight"
+        stable = getattr(self, "stable_rows", False) and self.rows in (1, 2, 4, 8)
+        # The stable projection planner switches from vector to grouped at width 32.
+        packed = (
+            stable
+            and packed_weight in self.tensors
+            and self.shapes[packed_weight][0] == conv_dim + 2 * heads
+            and (min(heads, conv_dim) >= 32 or conv_dim + 2 * heads < 32)
+        )
         layer["qkv"] = self._linear(
             f"layer.{index}.qkv",
             x,
-            attn + "in_proj_qkv.weight",
+            packed_weight if packed else attn + "in_proj_qkv.weight",
             projection_q8_cache,
         )
+        layer["packed_qkv"] = packed
         layer["z"] = self._linear(
             f"layer.{index}.z", x, attn + "in_proj_z.weight", projection_q8_cache
         )
         gates = attn + "in_proj_ab.weight"
-        heads = self.runner.linear_value_heads
         # Packing must preserve the projection's reduction order.
-        if (
-            gates in self.tensors
-            and getattr(self, "stable_rows", False)
-            and self.rows in (1, 2, 4, 8)
-            and not 16 <= heads < 32
-        ):
-            layer["ab"] = self._linear(f"layer.{index}.ab", x, gates)
-        else:
-            for name in ("a", "b"):
-                layer[name] = self._linear(
-                    f"layer.{index}.{name}",
-                    x,
-                    attn + f"in_proj_{name}.weight",
-                    projection_q8_cache,
-                )
-        qk_heads = 2 * self.runner.linear_key_heads
-        key_size = self.runner.linear_key_size
-        qk_width = qk_heads * key_size
-        conv_dim = (
-            qk_width + self.runner.linear_value_heads * self.runner.linear_value_size
-        )
+        if not packed:
+            if stable and gates in self.tensors and not 16 <= heads < 32:
+                layer["ab"] = self._linear(f"layer.{index}.ab", x, gates)
+            else:
+                for name in ("a", "b"):
+                    layer[name] = self._linear(
+                        f"layer.{index}.{name}",
+                        x,
+                        attn + f"in_proj_{name}.weight",
+                        projection_q8_cache,
+                    )
         conv = wp.empty((self.rows, conv_dim), dtype=self.dtype, device=self.device)
         layer["conv"] = conv
         # Keep the full convolution row stride between packed Q/K rows.
@@ -151,6 +155,10 @@ class QwenGatedDeltaPlan:
             attn + "out_proj.weight",
         )
 
+    def _convolution_input(self, layer):
+        qkv = self.tensors[layer["qkv"].outputs[0]]
+        return qkv[:, : layer["conv"].shape[1]] if layer["packed_qkv"] else qkv
+
     def _prepare_linear_attention(self, layer: dict, index: int) -> None:
         wp.launch_tiled(
             layer["lp_kernel"],
@@ -159,10 +167,15 @@ class QwenGatedDeltaPlan:
             block_dim=layer["lp_block"],
             device=self.device,
         )
-        if "ab" in layer:
-            op = layer["ab"]
-            self._execute_op(op)
-            projected = self.tensors[op.outputs[0]]
+        if layer["packed_qkv"] or "ab" in layer:
+            if layer["packed_qkv"]:
+                projected = self.tensors[layer["qkv"].outputs[0]][
+                    :, layer["conv"].shape[1] :
+                ]
+            else:
+                op = layer["ab"]
+                self._execute_op(op)
+                projected = self.tensors[op.outputs[0]]
             heads = self.runner.linear_value_heads
             a, b = projected[:, :heads], projected[:, heads:]
         else:
@@ -212,7 +225,7 @@ class QwenGatedDeltaPlan:
     def _execute_linear_attention_batch(self, layer: dict, index: int) -> None:
         for name in ("qkv", "z"):
             self._execute_op(layer[name])
-        qkv = self.tensors[layer["qkv"].outputs[0]]
+        qkv = self._convolution_input(layer)
         wp.launch(
             layer["conv_batch_kernels"][0],
             dim=layer["conv"].shape,
@@ -271,7 +284,7 @@ class QwenGatedDeltaPlan:
             return
         for name in ("qkv", "z"):
             self._execute_op(layer[name])
-        qkv = self.tensors[layer["qkv"].outputs[0]]
+        qkv = self._convolution_input(layer)
         _launch_causal_conv_rows(
             qkv,
             self.runner.weights[
