@@ -233,7 +233,7 @@ class _Qwen4Plan(QwenDecoderPlan):
             layer["mlp_mix"].mix()
             layer["mlp_mix"].inject(layer["experts"].execute(), self.residual)
         self.final_mix.mix()
-        return self.output_head.execute().reshape((1, -1, self.runner.vocab_size))
+        return self.output_head.execute().reshape((-1, 1, self.runner.vocab_size))
 
     def snapshot_prefix(self):
         for index, snapshot in self.conv_snapshots.items():
@@ -273,7 +273,7 @@ class Qwen4Runner(AutoregressiveRunner):
         path,
         device=None,
         cache_capacity=4096,
-        prefill_chunk_size=16,
+        prefill_chunk_size=None,
         use_cublas=True,
         rope_scaling=None,
     ):
@@ -287,7 +287,11 @@ class Qwen4Runner(AutoregressiveRunner):
         if not self.device.is_cuda:
             raise ValueError("Qwen4 requires a CUDA device")
         self.cache_capacity = int(cache_capacity)
-        self.prefill_chunk_size = int(prefill_chunk_size)
+        self.prefill_chunk_size = (
+            min(256, self.cache_capacity)
+            if prefill_chunk_size is None
+            else int(prefill_chunk_size)
+        )
         if not 2 <= self.prefill_chunk_size <= self.cache_capacity:
             raise ValueError("Qwen4 requires 2 <= prefill_chunk_size <= cache_capacity")
         rope = resolve_rope_parameters(

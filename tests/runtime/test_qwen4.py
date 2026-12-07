@@ -312,14 +312,18 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
     proposals = [*tokens[3:5], 15, 18]
     verifier = type(plan)(runner, len(proposals), all_logits=True)
     runner.prefill(prefix)
-    verified = runner._verify_rows(verifier, proposals).numpy()
+    logits = runner._verify_rows(verifier, proposals)
+    verified = logits.numpy()
+    np.testing.assert_array_equal(
+        runner.sample_greedy_rows(logits), verified[:, 0].argmax(axis=1)
+    )
     runner._commit_verified_rows(verifier, proposals[:2])
     assert runner.sequence_length == 5
     after_rollback = [runner.decode(token).numpy() for token in tokens[5:]]
     runner.prefill(prefix)
     sequential = [runner.decode(token).numpy() for token in tokens[3:]]
     np.testing.assert_allclose(
-        verified[:, :2], np.concatenate(sequential[:2], axis=1), atol=2e-3, rtol=5e-2
+        verified[:2], np.concatenate(sequential[:2]), atol=2e-3, rtol=5e-2
     )
     np.testing.assert_allclose(after_rollback, sequential[2:], atol=2e-3, rtol=5e-2)
 
