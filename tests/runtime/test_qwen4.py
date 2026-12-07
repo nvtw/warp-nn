@@ -381,6 +381,18 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path)
     mtp = create_text_runner(
         tmp_path, cache_capacity=16, prefill_chunk_size=8, use_mtp=True
     )
+    cache_prefix = tokens[:4]
+    mtp.prefill(cache_prefix)
+    index = config["num_hidden_layers"]
+    draft = type(plan)(mtp, len(cache_prefix), mtp=True)
+    wp.copy(draft.target_hidden, mtp._mtp_sync_plan(len(cache_prefix)).target_hidden)
+    key, value = mtp.kv_caches[index]
+    compressed, tail = mtp.sparse_caches[index]
+    cached = (key[:4], value[:4], compressed[:2], tail)
+    expected_cache = [array.numpy() for array in cached]
+    mtp._stage_mtp(draft, cache_prefix, 0)
+    for array, expected_state in zip(cached, expected_cache, strict=True):
+        np.testing.assert_array_equal(array.numpy(), expected_state)
     mtp.prefill(prefix)
     verified_tokens, accepted = mtp.decode_speculative(7, sample=lambda *_: vocab - 1)
     assert verified_tokens[-1] == vocab - 1

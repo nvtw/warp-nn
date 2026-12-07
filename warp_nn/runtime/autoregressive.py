@@ -237,15 +237,23 @@ class AutoregressiveRunner:
     def _stage_one(
         self, token_id: int, embeddings=None, positions=(), token_offset=0
     ) -> wp.array:
-        position = self.sequence_length
-        if hasattr(self._decode_plan, "rope_position_ids"):
+        plan = self._decode_plan
+        self._stage_single_position(plan, token_id, self.sequence_length)
+        self._stage_embedding_overrides(plan, embeddings, positions, token_offset)
+        partitions = getattr(plan, "attention_partitions", 256)
+        logits = self._run(plan, partitions)
+        self.sequence_length += 1
+        return logits
+
+    def _stage_single_position(self, plan, token_id, position):
+        if hasattr(plan, "rope_position_ids"):
             wp.launch(
                 _stage_mrope_token_position,
                 dim=1,
                 inputs=[
-                    self._decode_plan.input_ids,
-                    self._decode_plan.position_ids,
-                    self._decode_plan.rope_position_ids,
+                    plan.input_ids,
+                    plan.position_ids,
+                    plan.rope_position_ids,
                     self.sequence_end,
                     token_id,
                     position,
@@ -258,21 +266,14 @@ class AutoregressiveRunner:
                 _stage_token_position,
                 dim=1,
                 inputs=[
-                    self._decode_plan.input_ids,
-                    self._decode_plan.position_ids,
+                    plan.input_ids,
+                    plan.position_ids,
                     self.sequence_end,
                     token_id,
                     position,
                 ],
                 device=self.device,
             )
-        self._stage_embedding_overrides(
-            self._decode_plan, embeddings, positions, token_offset
-        )
-        partitions = getattr(self._decode_plan, "attention_partitions", 256)
-        logits = self._run(self._decode_plan, partitions)
-        self.sequence_length += 1
-        return logits
 
     def _plan_for_rows(self, rows: int):
         plans = getattr(self, "_chunk_plans", None)

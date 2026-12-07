@@ -343,24 +343,29 @@ class QwenDecoderPlan(QwenGatedDeltaPlan):
         )
         self._execute_op(layer["output"])
 
-    def _execute_full_attention(self, layer: dict, index: int) -> None:
+    def _execute_full_attention(
+        self, layer: dict, index: int, *, cache_only: bool = False
+    ) -> None:
         if self.decode_batch:
             self._execute_full_attention_batch(layer, index)
             return
-        for name in ("q_proj", "k_proj", "v_proj"):
+        for name in (
+            ("k_proj", "v_proj") if cache_only else ("q_proj", "k_proj", "v_proj")
+        ):
             self._execute_op(layer[name])
-        wp.launch(
-            _unpack_gated_heads_kernel,
-            dim=(self.rows, self.runner.query_heads, self.runner.head_size),
-            inputs=[
-                self.tensors[layer["q_proj"].outputs[0]],
-                layer["q"],
-                layer["attention_gate"],
-                self.runner.head_size,
-                False,  # Qwen GGUF preserves split-half Q/K channels.
-            ],
-            device=self.device,
-        )
+        if not cache_only:
+            wp.launch(
+                _unpack_gated_heads_kernel,
+                dim=(self.rows, self.runner.query_heads, self.runner.head_size),
+                inputs=[
+                    self.tensors[layer["q_proj"].outputs[0]],
+                    layer["q"],
+                    layer["attention_gate"],
+                    self.runner.head_size,
+                    False,  # Qwen GGUF preserves split-half Q/K channels.
+                ],
+                device=self.device,
+            )
         for projected, output in (
             (layer["k_proj"], layer["k"]),
             (layer["v_proj"], layer["v"]),
@@ -375,10 +380,11 @@ class QwenDecoderPlan(QwenGatedDeltaPlan):
                 ],
                 device=self.device,
             )
-        self._execute_op(layer["q_norm"])
+        if not cache_only:
+            self._execute_op(layer["q_norm"])
         self._execute_op(layer["k_norm"])
         rotary = _get_mrope_embedding_kernel(self.dtype)
-        for source, output, heads in (
+        rotations = (
             (
                 self.tensors[layer["q_norm"].outputs[0]],
                 layer["q_rotated"],
@@ -389,7 +395,8 @@ class QwenDecoderPlan(QwenGatedDeltaPlan):
                 layer["k_rotated"],
                 self.runner.kv_heads,
             ),
-        ):
+        )
+        for source, output, heads in rotations[1:] if cache_only else rotations:
             wp.launch(
                 rotary,
                 dim=(1, heads, self.rows, self.runner.head_size),
@@ -420,6 +427,10 @@ class QwenDecoderPlan(QwenGatedDeltaPlan):
                 ],
                 device=self.device,
             )
+        if cache_only:
+            if "indexer" in layer:
+                layer["indexer"].update_cache(self.runner.sequence_end)
+            return
         if self.flash_prefill:
             from warp_nn.flash_attention import flash_gqa_cache_forward
 

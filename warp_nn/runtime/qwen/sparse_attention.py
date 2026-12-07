@@ -156,10 +156,22 @@ class Qwen4SparseIndexer:
         self.rotate = _get_mrope_embedding_kernel(source.dtype)
 
     def select(self, sequence_end, position_ids, *, active_groups=None):
+        self.update_cache(
+            sequence_end,
+            position_ids if self.selector.has_competing_groups(active_groups) else None,
+        )
+        return self.selector.select(
+            self.query_rotated,
+            self.compressed,
+            sequence_end,
+            active_groups=active_groups,
+        )
+
+    def update_cache(self, sequence_end, position_ids=None):
         tensors = self.tensors
         execute_operations(self.projection, tensors, self.shapes, self.device)
         projected = tensors["projected"]
-        needs_scores = self.selector.has_competing_groups(active_groups)
+        needs_scores = position_ids is not None
         if needs_scores:
             query = tensors["query"].reshape((self.rows, self.heads * self.width))
             wp.launch(
@@ -228,12 +240,6 @@ class Qwen4SparseIndexer:
                 self.compressed,
             ],
             device=self.device,
-        )
-        return self.selector.select(
-            self.query_rotated,
-            self.compressed,
-            sequence_end,
-            active_groups=active_groups,
         )
 
     def update_tail(self, sequence_end, rows):
@@ -327,7 +333,17 @@ class Qwen4SparseKeySelector:
     """Select complete key groups and retain the incomplete causal tail."""
 
     def __init__(
-        self, rows, max_groups, heads, width, group_size, budget, dtype, device
+        self,
+        rows,
+        max_groups,
+        heads,
+        width,
+        group_size,
+        budget,
+        dtype,
+        device,
+        *,
+        cache_only=False,
     ):
         if rows < 1 or max_groups < 1 or group_size < 1 or budget < group_size:
             raise ValueError("Invalid Qwen4 sparse attention geometry")
@@ -338,6 +354,8 @@ class Qwen4SparseKeySelector:
         self.max_groups = max_groups
         self.group_size = group_size
         self.group_budget = budget // group_size
+        if cache_only:
+            return
         self.indices = wp.empty(
             (rows, min(max_groups, self.group_budget) * group_size + group_size - 1),
             dtype=wp.int32,

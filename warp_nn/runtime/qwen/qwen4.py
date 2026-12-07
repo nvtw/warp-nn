@@ -127,6 +127,7 @@ class _Qwen4Plan(QwenDecoderPlan):
                 config["indexer_budget"],
                 self.dtype,
                 self.device,
+                cache_only=not output_logits,
             )
             self.attention_partitions = 32 if rows == 1 else 4
             self.partitioned_attention = {
@@ -206,6 +207,9 @@ class _Qwen4Plan(QwenDecoderPlan):
                 self._layer_buffer_pool["attention"],
                 preserved_roles=("qkv",) if all_logits else (),
             )
+            self.layers.append(layer)
+            if not output_logits:
+                continue
             mlp_mix = Qwen4GatedResidual(
                 self.residual,
                 runner.weights,
@@ -223,7 +227,6 @@ class _Qwen4Plan(QwenDecoderPlan):
                 cublas=runner.cublas,
                 scratch=self._layer_buffer_pool["experts"],
             )
-            self.layers.append(layer)
         self.output_head = None
         if output_logits:
             self.final_mix = Qwen4GatedResidual(
@@ -325,6 +328,9 @@ class _Qwen4Plan(QwenDecoderPlan):
             if "ple" in layer:
                 layer["ple"].execute()
             layer["attention_mix"].mix()
+            if self.output_head is None:
+                self._execute_full_attention(layer, index, cache_only=True)
+                continue
             if layer["kind"] == "linear_attention":
                 self._execute_linear_attention(layer, index)
             else:
@@ -578,7 +584,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
             self._mtp_carry.zero_()
 
     def _run(self, plan, graph_key=None, *, start=None):
-        if self.sparse_caches:
+        if self.sparse_caches and plan.output_head is not None:
             group_size = self.config["indexer_compress_ratio"]
             end = (self.sequence_length if start is None else start) + plan.rows
             groups = end // group_size
@@ -643,7 +649,10 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         return plan
 
     def _stage_mtp(self, plan, tokens, start):
-        self._stage_positions(plan, tokens, start)
+        if plan.rows == 1:
+            self._stage_single_position(plan, tokens[0], start)
+        else:
+            self._stage_positions(plan, tokens, start)
         return self._run(plan, start=start)
 
     def _sync_mtp(self, tokens, hidden):
