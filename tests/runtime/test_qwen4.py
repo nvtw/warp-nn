@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import numpy as np
 import pytest
 import warp as wp
 
 from tests.utilities import write_safetensors
+from warp_nn.runtime import Qwen4Runner, create_text_runner
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
 from warp_nn.runtime.operators import _allocate_partitioned_gqa, _launch_partitioned_gqa
@@ -17,6 +20,173 @@ from warp_nn.runtime.qwen.sparse_attention import (
     Qwen4SparseIndexer,
     Qwen4SparseKeySelector,
 )
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(tmp_path):
+    rng = np.random.default_rng(62)
+    hidden, head, rank, groups, vocab, experts = 32, 32, 8, 2, 24, 3
+    channels = hidden * groups
+    config = {
+        "hidden_size": hidden,
+        "vocab_size": vocab,
+        "hc_count": groups,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": head,
+        "linear_num_key_heads": 1,
+        "linear_num_value_heads": 1,
+        "linear_key_head_dim": head,
+        "linear_value_head_dim": head,
+        "linear_conv_kernel_dim": 3,
+        "output_gate_type": "sigmoid",
+        "indexer_compress_ratio": 2,
+        "indexer_n_heads": 2,
+        "indexer_head_dim": head,
+        "indexer_budget": 4,
+        "num_experts": experts,
+        "num_experts_per_tok": 2,
+        "ple_layer_ids": [1],
+        "split_ngram_parts": 1,
+        "ngram_size": 2,
+        "ple_conv_kernel_size": 2,
+        "eos_token_id": 0,
+        "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 32,
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.5,
+        },
+    }
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "text_config": config})
+    )
+    tensors = {}
+
+    def add(prefix, shapes):
+        for name, shape in shapes.items():
+            value = rng.normal(0, 0.12, size=shape).astype(np.float32)
+            bits = (value.view(np.uint32) >> 16).astype(np.uint16)
+            tensors[prefix + name] = ("BF16", shape, bits.tobytes())
+
+    text = "model.language_model."
+    mixer = {
+        "hc_norm.weight": (channels,),
+        "input_mix_weight_down.weight": (rank, channels),
+        "input_mix_weight_up.weight": (channels, rank),
+    }
+    add(
+        "",
+        {
+            "lm_head.weight": (vocab, hidden),
+            text + "embed_tokens.weight": (vocab, hidden),
+        },
+    )
+    add(text + "hyper_connection_mixer.", mixer)
+    for index in range(2):
+        layer = f"{text}layers.{index}."
+        for prefix in ("attn_hyper_connection.", "mlp_hyper_connection."):
+            add(
+                layer + prefix,
+                {**mixer, "block_inject_weight.weight": (groups, channels)},
+            )
+        add(
+            layer + "mlp.",
+            {
+                "gate.weight": (experts, hidden),
+                "experts.gate_up_proj": (experts, 2 * rank, hidden),
+                "experts.down_proj": (experts, hidden, rank),
+                "shared_expert_gate.weight": (1, hidden),
+                "shared_expert.gate_proj.weight": (rank, hidden),
+                "shared_expert.up_proj.weight": (rank, hidden),
+                "shared_expert.down_proj.weight": (hidden, rank),
+            },
+        )
+    add(
+        text + "layers.0.linear_attn.",
+        {
+            "in_proj_qkv.weight": (head * 3, hidden),
+            "in_proj_z.weight": (head, hidden),
+            "in_proj_a.weight": (1, hidden),
+            "in_proj_b.weight": (1, hidden),
+            "conv1d.weight": (head * 3, 1, 3),
+            "norm.weight": (head,),
+            "out_proj.weight": (hidden, head),
+            "A_log": (1,),
+            "dt_bias": (1,),
+        },
+    )
+    add(
+        text + "layers.1.self_attn.",
+        {
+            "q_proj.weight": (head * 4, hidden),
+            "k_proj.weight": (head, hidden),
+            "v_proj.weight": (head, hidden),
+            "o_proj.weight": (hidden, 2 * head),
+            "q_norm.weight": (head,),
+            "k_norm.weight": (head,),
+            "indexer.index_qk_proj.weight": (3 * head, hidden),
+            "indexer.q_layernorm.weight": (head,),
+            "indexer.k_layernorm.weight": (head,),
+        },
+    )
+    ple = text + "layers.0.ple."
+    add(
+        ple,
+        {
+            "key_proj.weight": (channels, rank),
+            "value_proj.weight": (hidden, rank),
+            "norm_key.weight": (channels,),
+            "norm_query.weight": (channels,),
+            "norm_conv.weight": (channels,),
+            "conv1d.weight": (channels, 1, 2),
+        },
+    )
+    table = (
+        rng.normal(0, 0.1, size=(31, rank)).astype(np.float32).view(np.uint32) >> 16
+    ).astype(np.uint16)
+    tensors[ple + "ple_embedding.ngram_embedding.shard_0.weight"] = (
+        "BF16",
+        table.shape,
+        table.tobytes(),
+    )
+    for name, values in {
+        "layer_multipliers": [7, 13],
+        "ngram_heads_vocab_sizes": [29],
+        "ngram_heads_offsets": [0],
+    }.items():
+        data = np.asarray(values, dtype=np.int64)
+        tensors[ple + "ple_embedding." + name] = ("I64", data.shape, data.tobytes())
+    write_safetensors(tmp_path / "model.safetensors", tensors)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "total_size": float(
+                        sum(len(data) for _, _, data in tensors.values())
+                    )
+                },
+                "weight_map": dict.fromkeys(tensors, "model.safetensors"),
+            }
+        )
+    )
+    runner = create_text_runner(tmp_path, cache_capacity=16, prefill_chunk_size=8)
+    assert isinstance(runner, Qwen4Runner)
+    tokens = [1, 4, 2, 7, 0, 5, 9, 3]
+    expected = runner.prefill(tokens).numpy().copy()
+    assert expected.shape == (1, 1, vocab)
+    assert np.isfinite(expected).all()
+    runner.prefill(tokens[:3])
+    runner.append(tokens[3:-1])
+    logits = runner.decode(tokens[-1])
+    actual = logits.numpy()
+    assert runner.sequence_length == len(tokens)
+    np.testing.assert_allclose(actual, expected, atol=2e-3, rtol=5e-2)
+    assert runner.sample_greedy(logits) == int(actual.argmax())
+    np.testing.assert_allclose(runner.prefill(tokens).numpy(), expected)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

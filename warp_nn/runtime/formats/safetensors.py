@@ -101,6 +101,8 @@ def read_safetensors_index(path: str | Path) -> SafeTensorIndex:
             raise ValueError(f"Safetensors shard '{shard}' must be a local filename")
         weights.append((name, shard))
     total_size = metadata.get("total_size")
+    if isinstance(total_size, float) and total_size.is_integer():
+        total_size = metadata["total_size"] = int(total_size)
     if total_size is not None and (
         isinstance(total_size, bool)
         or not isinstance(total_size, int)

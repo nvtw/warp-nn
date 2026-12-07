@@ -54,6 +54,7 @@ from warp_nn.runtime.nemotron.omni import (
 from warp_nn.runtime.qwen.qwen3 import Qwen3OnnxRunner, sample_token
 from warp_nn.runtime.tokenizers import Qwen3Tokenizer, parse_qwen_tool_calls
 from warp_nn.runtime.qwen.qwen35 import Qwen35Runner
+from warp_nn.runtime.qwen.qwen4 import Qwen4Runner
 from warp_nn.runtime.qwen.vision import (
     QwenMultimodalProcessor,
     QwenMultimodalPrompt,
@@ -88,7 +89,12 @@ def create_text_runner(path, **kwargs):
             raise ValueError("Unsupported GGUF model architecture") from exc
         return runner_type(path, **kwargs)
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    runner_types = {"muse_glimmer": MuseGlimmerRunner, "nemotron_h": NemotronHRunner}
+    runner_types = {
+        "muse_glimmer": MuseGlimmerRunner,
+        "nemotron_h": NemotronHRunner,
+        "qwen4_moe": Qwen4Runner,
+        "qwen4_moe_text": Qwen4Runner,
+    }
     model_type = config.get("model_type")
     if config.get("llm_config", {}).get("model_type") == "nemotron_h":
         model_type = "nemotron_h"
@@ -168,6 +174,7 @@ __all__ = [
     "MuseGlimmerTokenizer",
     "Qwen3OnnxRunner",
     "Qwen35Runner",
+    "Qwen4Runner",
     "Qwen3Tokenizer",
     "QwenMultimodalProcessor",
     "QwenMultimodalPrompt",

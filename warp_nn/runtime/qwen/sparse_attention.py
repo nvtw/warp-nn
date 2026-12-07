@@ -277,6 +277,7 @@ def _get_qsa_score_kernel(dtype, heads, width):
         )
         wp.tile_store(groups[row], indices, offset=offset)
 
+    score_groups.module.options["enable_backward"] = False
     return key_tile, score_groups
 
 
