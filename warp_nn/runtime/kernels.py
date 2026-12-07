@@ -2144,12 +2144,13 @@ def _causal_conv_rows_kernel(
     state: wp.array2d[Any],
     output: wp.array2d[Any],
     has_bias: bool,
+    dilation: int,
 ):
     """Apply optionally biased SiLU causal convolution to row-major tokens."""
     token, channel = wp.tid()
     total = wp.float32(bias[channel]) if has_bias else wp.float32(0.0)
     for kernel_index in range(weight.shape[2]):
-        source_token = token + kernel_index - state.shape[1]
+        source_token = token + kernel_index * dilation - state.shape[1]
         value = (
             wp.float32(state[channel, source_token + state.shape[1]])
             if source_token < 0

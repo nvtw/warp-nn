@@ -487,6 +487,7 @@ class _NemotronPlan:
                 self.runner.conv_states[index],
                 layer["conv"],
                 True,
+                1,
             ],
             device=self.device,
         )

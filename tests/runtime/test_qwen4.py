@@ -9,6 +9,82 @@ from tests.utilities import write_safetensors
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.qwen.gated_residual import Qwen4GatedResidual
 from warp_nn.runtime.qwen.ngram import QwenNGramEmbedding, QwenNGramIndex
+from warp_nn.runtime.qwen.per_layer_embedding import Qwen4PerLayerEmbedding
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_per_layer_embedding_matches_reference_across_prefill_and_decode():
+    rng = np.random.default_rng(39)
+    rows, groups, hidden, dilation = 8, 2, 17, 3
+    channels = groups * hidden
+    residual = rng.normal(size=(rows, channels)).astype(np.float16)
+    embeddings = rng.normal(size=(rows, hidden)).astype(np.float16)
+    weights = {
+        name: rng.normal(0, 0.15, size=shape).astype(np.float16)
+        for name, shape in {
+            "key_proj.weight": (channels, hidden),
+            "value_proj.weight": (hidden, hidden),
+            "norm_key.weight": (channels,),
+            "norm_query.weight": (channels,),
+            "norm_conv.weight": (channels,),
+            "conv1d.weight": (channels, 1, 3),
+        }.items()
+    }
+
+    def rms(values, weight):
+        grouped = values.astype(np.float32).reshape(rows, groups, hidden)
+        grouped /= np.sqrt(np.mean(grouped**2, axis=-1, keepdims=True) + 1e-6)
+        return (
+            grouped.reshape(rows, channels) * (1.0 + weight.astype(np.float32))
+        ).astype(np.float16)
+
+    key = rms(embeddings @ weights["key_proj.weight"].T, weights["norm_key.weight"])
+    query = rms(residual, weights["norm_query.weight"])
+    value = embeddings @ weights["value_proj.weight"].T
+    dot = (key * query).reshape(rows, groups, hidden).sum(axis=-1).astype(np.float16)
+    scores = (dot / np.sqrt(hidden)).astype(np.float16)
+    roots = (np.sign(scores) * np.sqrt(np.maximum(abs(scores), 1e-6))).astype(
+        np.float16
+    )
+    gate = (1.0 / (1.0 + np.exp(-roots.astype(np.float32)))).astype(np.float16)
+    gated = (gate[:, :, None] * value[:, None, :]).reshape(rows, channels)
+    normalized = rms(gated, weights["norm_conv.weight"])
+    padded = np.pad(normalized.astype(np.float32), ((2 * dilation, 0), (0, 0)))
+    conv = sum(
+        padded[tap * dilation : tap * dilation + rows]
+        * weights["conv1d.weight"][:, 0, tap]
+        for tap in range(3)
+    )
+    conv = (conv / (1.0 + np.exp(-conv))).astype(np.float16)
+    expected = residual + (gated + conv)
+
+    device = "cuda:0"
+    device_weights = {
+        key: wp.array(value, device=device) for key, value in weights.items()
+    }
+    for boundaries in ((0, rows), (0, 3, 7, rows)):
+        state = wp.zeros((channels, 2 * dilation), dtype=wp.float16, device=device)
+        result = []
+        for start, end in zip(boundaries[:-1], boundaries[1:]):
+            actual = wp.array(residual[start:end], device=device)
+            plan = Qwen4PerLayerEmbedding(
+                actual,
+                wp.array(embeddings[start:end], device=device),
+                device_weights,
+                "",
+                state,
+                groups=groups,
+                dilation=dilation,
+                epsilon=1e-6,
+            )
+            plan.execute()
+            result.append(actual.numpy())
+        np.testing.assert_allclose(
+            np.concatenate(result), expected, atol=3e-3, rtol=2e-3
+        )
+        np.testing.assert_allclose(
+            state.numpy(), normalized[-2 * dilation :].T, atol=4e-3, rtol=3e-3
+        )
 
 
 def test_ngram_rows_match_incremental_decode_and_reset_at_eos():

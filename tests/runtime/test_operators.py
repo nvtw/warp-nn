@@ -1330,7 +1330,7 @@ def test_gated_delta_preparation_and_row_causal_conv():
     wp.launch(
         _causal_conv_rows_kernel,
         dim=(rows, channels),
-        inputs=[x, weight, bias, state, output, True],
+        inputs=[x, weight, bias, state, output, True, 1],
         device="cpu",
     )
     wp.launch(

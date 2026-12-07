@@ -1001,6 +1001,7 @@ class _Qwen35Plan:
                 self.runner.conv_states[index],
                 layer["conv"],
                 False,
+                1,
             ],
             device=self.device,
         )
