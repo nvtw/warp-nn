@@ -10,6 +10,7 @@ import warp as wp
 
 from tests.utilities import write_safetensors
 from warp_nn.runtime import Qwen4Runner, create_text_runner, create_tokenizer
+from warp_nn.runtime.chat import ChatEncodingCache
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
 from warp_nn.runtime.operators import _allocate_partitioned_gqa, _launch_partitioned_gqa
@@ -86,6 +87,46 @@ def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
     assert reasoning == "</think> is text"
     assert text == ""
     assert calls == [{"name": "write", "arguments": {"body": "  </tool_call>\n"}}]
+    generated = [
+        *ordinary,
+        ord(" "),
+        controls["</think>"],
+        *call,
+        controls["<|im_end|>"],
+    ]
+    messages = [{"role": "user", "content": "Use the write tool."}]
+    assistant = {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": reasoning,
+        "_raw_token_ids": generated,
+        "tool_calls": [{"id": "call-1", "function": calls[0]}],
+    }
+    result = {"role": "tool", "tool_call_id": "call-1", "content": "Written."}
+    history = [*messages, assistant]
+    canonical = tokenizer.encode_chat(history, tools=tools, add_generation_prompt=False)
+    full = tokenizer.encode_chat([*history, result], tools=tools)
+    assert full[: len(canonical)] == canonical
+    for local in (False, True):
+        cache = ChatEncodingCache(tokenizer)
+        prompt_ids = cache.encode_chat(messages, tools=tools)
+        cache.extend_raw(generated)
+        resumed = (
+            cache.encode_chat([*history, result], use_local_tokens=True, tools=tools)
+            if local
+            else cache.encode_continuation(history, [result], tools=tools)
+        )
+        assert resumed == [*prompt_ids, *generated, ord("\n"), *full[len(canonical) :]]
+
+    next_user = {"role": "user", "content": "Start a new task."}
+    options = {"tools": tools, "preserve_thinking": False}
+    cache = ChatEncodingCache(tokenizer)
+    cache.encode_chat(messages, **options)
+    cache.extend_raw(generated)
+    assert cache.encode_continuation(history, [next_user], **options) == (
+        tokenizer.encode_chat([*history, next_user], **options)
+    )
+
     literal_call = tokenizer.encode(
         f"<tool_call>{body}</tool_call>", allow_special=False
     )

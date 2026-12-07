@@ -153,15 +153,6 @@ class Qwen4Tokenizer(ByteLevelTokenizer):
             or (effort == "off") == enable_thinking
         ):
             raise ValueError("Qwen4 reasoning effort must agree with enable_thinking")
-        messages = list(_ordered_messages(list(messages)))
-        last_user = max(
-            (
-                index
-                for index, message in enumerate(messages)
-                if message["role"] == "user"
-            ),
-            default=-1,
-        )
         ids = self.encode("<|im_start|>system\n")
         ids.extend(
             self.encode(f"Reasoning effort is set to {effort}.", allow_special=False)
@@ -189,6 +180,50 @@ class Qwen4Tokenizer(ByteLevelTokenizer):
             ids.extend(self.encode(_TOOL_EXAMPLE, allow_special=False))
             ids.extend(self.encode("</tool_call>"))
         ids.extend(self.encode("<|im_end|>\n"))
+        messages = list(_ordered_messages(list(messages)))
+        ids.extend(
+            self._encode_messages(
+                messages, preserve_thinking, enable_thinking, add_generation_prompt
+            )
+        )
+        return ids
+
+    def encode_chat_suffix(
+        self,
+        assistant,
+        suffix,
+        *,
+        enable_thinking=True,
+        preserve_thinking=True,
+        add_generation_prompt=True,
+        **_,
+    ):
+        """Render turns following an already cached assistant terminator."""
+        if not preserve_thinking and any(
+            message["role"] == "user" for message in suffix
+        ):
+            return None
+        ordered = list(_ordered_messages([assistant, *suffix]))
+        ids = self.encode("\n")
+        ids.extend(
+            self._encode_messages(
+                ordered[1:], preserve_thinking, enable_thinking, add_generation_prompt
+            )
+        )
+        return ids
+
+    def _encode_messages(
+        self, messages, preserve_thinking, enable_thinking, add_generation_prompt
+    ):
+        last_user = max(
+            (
+                index
+                for index, message in enumerate(messages)
+                if message["role"] == "user"
+            ),
+            default=-1,
+        )
+        ids = []
         for index, message in enumerate(messages):
             role = "system" if message["role"] == "developer" else message["role"]
             if role not in ("system", "user", "assistant", "tool"):

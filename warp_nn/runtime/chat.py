@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -180,16 +181,27 @@ class ChatEncodingCache:
         self._incremental = callable(
             getattr(tokenizer, "format_chat", None)
         ) and callable(getattr(tokenizer, "encode", None))
+        self._encode_suffix = getattr(tokenizer, "encode_chat_suffix", None)
         self.reset()
 
     def reset(self) -> None:
         """Forget the cached rendered and tokenized history."""
         self._rendered = ""
         self._token_ids: list[int] = []
+        self._raw_completion: list[int] = []
+        self._messages: list[Mapping[str, object]] = []
+        self._encoding_options: dict[str, Any] = {}
 
     def extend_raw(self, token_ids: Sequence[int]) -> None:
         """Append exact model-generated IDs to the cached assistant prefix."""
-        if not token_ids or not self._incremental:
+        if not token_ids:
+            return
+        if self._encode_suffix is not None:
+            if not self._token_ids:
+                raise ValueError("encode_chat must be called before extend_raw")
+            self._raw_completion.extend(int(token_id) for token_id in token_ids)
+            return
+        if not self._incremental:
             return
         if not self._rendered:
             raise ValueError("encode_chat must be called before extend_raw")
@@ -198,9 +210,27 @@ class ChatEncodingCache:
         self._token_ids.extend(ids)
 
     def encode_chat(
-        self, messages: Sequence[Mapping[str, object]], **kwargs: Any
+        self,
+        messages: Sequence[Mapping[str, object]],
+        *,
+        use_local_tokens=False,
+        **kwargs: Any,
     ) -> list[int]:
         """Return exact chat IDs, reusing an unchanged rendered prefix when possible."""
+        if self._encode_suffix is not None:
+            assistant = len(self._messages)
+            if (
+                use_local_tokens
+                and self._raw_completion
+                and assistant + 1 < len(messages)
+                and messages[assistant].get("_raw_token_ids") == self._raw_completion
+            ):
+                return self.encode_continuation(
+                    messages[: assistant + 1], messages[assistant + 1 :], **kwargs
+                )
+            return self._save_token_chat(
+                messages, kwargs, self.tokenizer.encode_chat(messages, **kwargs)
+            )
         if not self._incremental:
             return self.tokenizer.encode_chat(messages, **kwargs)
         rendered = self.tokenizer.format_chat(messages, **kwargs)
@@ -214,6 +244,13 @@ class ChatEncodingCache:
         self._token_ids = list(token_ids)
         return list(token_ids)
 
+    def _save_token_chat(self, messages, options, token_ids):
+        self._messages = deepcopy(list(messages))
+        self._encoding_options = deepcopy(options)
+        self._token_ids = list(token_ids)
+        self._raw_completion.clear()
+        return list(token_ids)
+
     def encode_continuation(
         self,
         prefix: Sequence[Mapping[str, object]],
@@ -221,6 +258,25 @@ class ChatEncodingCache:
         **kwargs: Any,
     ) -> list[int]:
         """Append a verified chat suffix after exact generated token IDs."""
+        if self._encode_suffix is not None:
+            messages = [*prefix, *suffix]
+            if (
+                prefix
+                and suffix
+                and self._raw_completion
+                and self._raw_completion[-1] == self.tokenizer.eos_token_id
+                and kwargs == self._encoding_options
+                and list(prefix[:-1]) == self._messages
+                and prefix[-1].get("role") == "assistant"
+            ):
+                tail = self._encode_suffix(prefix[-1], suffix, **kwargs)
+                if tail is not None:
+                    return self._save_token_chat(
+                        messages,
+                        kwargs,
+                        [*self._token_ids, *self._raw_completion, *tail],
+                    )
+            return self.encode_chat(messages, **kwargs)
         if not self._incremental or not self._rendered:
             return self.encode_chat([*prefix, *suffix], **kwargs)
         prefix_rendered = self.tokenizer.format_chat(

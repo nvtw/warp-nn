@@ -813,7 +813,9 @@ def main(argv=None, *, coding_agent=False):
                 token_ids = (
                     list(multimodal_prompt.token_ids)
                     if multimodal_prompt
-                    else chat_encoder.encode_chat(messages, **encode_options)
+                    else chat_encoder.encode_chat(
+                        messages, use_local_tokens=True, **encode_options
+                    )
                 )
                 if (
                     coding_tools
