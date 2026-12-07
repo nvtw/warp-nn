@@ -2183,9 +2183,11 @@ def _convolve_short_rows_and_advance(
     _advance_conv_channel(x, state, channel)
 
 
-def _launch_causal_conv_rows(x, weight, bias, state, output, has_bias, dilation):
+def _launch_causal_conv_rows(
+    x, weight, bias, state, output, has_bias, dilation, *, advance_state=True
+):
     inputs = [x, weight, bias, state, output, has_bias, dilation]
-    if x.shape[0] <= 2:
+    if advance_state and x.shape[0] <= 2:
         wp.launch(
             _convolve_short_rows_and_advance,
             x.shape[1],
@@ -2195,9 +2197,13 @@ def _launch_causal_conv_rows(x, weight, bias, state, output, has_bias, dilation)
         )
         return
     wp.launch(_causal_conv_rows_kernel, x.shape, inputs=inputs, device=x.device)
-    wp.launch(
-        _update_conv_rows_state_kernel, x.shape[1], inputs=[x, state], device=x.device
-    )
+    if advance_state:
+        wp.launch(
+            _update_conv_rows_state_kernel,
+            x.shape[1],
+            inputs=[x, state],
+            device=x.device,
+        )
 
 
 @lru_cache(maxsize=None)

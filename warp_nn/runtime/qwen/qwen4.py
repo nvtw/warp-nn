@@ -256,10 +256,6 @@ class _Qwen4Plan(QwenDecoderPlan):
                 **linear,
             )
         if all_logits:
-            self.conv_snapshots = {
-                index: wp.empty_like(state)
-                for index, state in runner.conv_states.items()
-            }
             self.tail_snapshots = {
                 index: wp.empty_like(tail)
                 for index, (_, tail) in runner.sparse_caches.items()
@@ -303,8 +299,6 @@ class _Qwen4Plan(QwenDecoderPlan):
 
     def execute(self):
         if self.all_logits:
-            for index, snapshot in self.conv_snapshots.items():
-                wp.copy(snapshot, self.runner.conv_states[index])
             for index, snapshot in self.tail_snapshots.items():
                 wp.copy(snapshot, self.runner.sparse_caches[index][1])
         wp.launch(
@@ -346,7 +340,7 @@ class _Qwen4Plan(QwenDecoderPlan):
             )
         for index, layer in zip(self.layer_indices, self.layers, strict=True):
             if "ple" in layer:
-                layer["ple"].execute()
+                layer["ple"].execute(advance_conv_state=not self.all_logits)
             mixed = layer["attention_mix"].mix()
             tap = self.dflash_taps.get(index)
             if tap is not None:
@@ -369,7 +363,9 @@ class _Qwen4Plan(QwenDecoderPlan):
                 self._execute_full_attention(layer, index, cache_only=True)
                 continue
             if layer["kind"] == "linear_attention":
-                self._execute_linear_attention(layer, index)
+                self._execute_linear_attention(
+                    layer, index, advance_conv_state=not self.all_logits
+                )
             else:
                 self._execute_full_attention(layer, index)
             update = self.tensors[layer["output"].outputs[0]]
@@ -380,10 +376,9 @@ class _Qwen4Plan(QwenDecoderPlan):
             self.final_mix.mix()
             return self.output_head.execute().reshape((-1, 1, self.runner.vocab_size))
 
-    def restore_prefix(self, rows):
-        for index, snapshot in self.conv_snapshots.items():
-            wp.copy(self.runner.conv_states[index], snapshot)
-        for index, layer in enumerate(self.layers):
+    def commit_prefix(self, rows):
+        """Advance convolution state over the accepted rows and repair rejected tails."""
+        for index, layer in zip(self.layer_indices, self.layers, strict=True):
             if layer["kind"] == "linear_attention":
                 self._restore_linear_prefix(layer, index, rows)
             if "ple" in layer:
@@ -395,7 +390,7 @@ class _Qwen4Plan(QwenDecoderPlan):
                     inputs=[inputs, ple.state],
                     device=self.device,
                 )
-            if "indexer" in layer:
+            if rows < self.rows and "indexer" in layer:
                 indexer = layer["indexer"]
                 wp.copy(indexer.tail, self.tail_snapshots[index])
                 indexer.update_tail(self.runner.sequence_end, rows)
@@ -721,20 +716,18 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         return self._stage_rows(plan, token_ids)
 
     def _commit_verified_rows(self, plan, token_ids):
-        if len(token_ids) < plan.rows:
-            self.sequence_length -= plan.rows - len(token_ids)
+        rows = len(token_ids)
+        if rows < plan.rows:
+            self.sequence_length -= plan.rows - rows
             wp.launch(
                 _set_sequence_end,
                 dim=1,
                 inputs=[self.sequence_end, self.sequence_length - 1],
                 device=self.device,
             )
-            rows = len(token_ids)
-            super()._run(
-                plan,
-                ("restore_prefix", rows),
-                execute=partial(plan.restore_prefix, rows),
-            )
+        super()._run(
+            plan, ("commit_prefix", rows), execute=partial(plan.commit_prefix, rows)
+        )
         self._remember(token_ids)
 
     def _verification_plan(self, rows):

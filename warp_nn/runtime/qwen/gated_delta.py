@@ -22,8 +22,9 @@ class QwenGatedDeltaPlan:
     """Build per-layer projections and apply Qwen Gated DeltaNet state updates."""
 
     def _restore_linear_prefix(self, layer, index, rows):
-        state = self.runner.recurrent_states[index]
-        wp.copy(state, layer["state_history"][rows - 1])
+        if rows < self.rows:
+            state = self.runner.recurrent_states[index]
+            wp.copy(state, layer["state_history"][rows - 1])
         qkv = self._convolution_input(layer)[:rows]
         wp.launch(
             _update_conv_rows_state_kernel,
@@ -278,7 +279,9 @@ class QwenGatedDeltaPlan:
         )
         self._finish_linear_attention(layer, index)
 
-    def _execute_linear_attention(self, layer: dict, index: int) -> None:
+    def _execute_linear_attention(
+        self, layer: dict, index: int, *, advance_conv_state: bool = True
+    ) -> None:
         if self.decode_batch:
             self._execute_linear_attention_batch(layer, index)
             return
@@ -295,6 +298,7 @@ class QwenGatedDeltaPlan:
             layer["conv"],
             False,
             1,
+            advance_state=advance_conv_state,
         )
         self._prepare_linear_attention(layer, index)
         state = self.runner.recurrent_states[index]

@@ -520,6 +520,18 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
     )
     np.testing.assert_allclose(after_rollback, sequential[2:], atol=2e-3, rtol=5e-2)
 
+    runner.prefill(prefix)
+    before_verification = [state.numpy().copy() for state in runner.conv_states.values()]
+    block = tokens[3:7]
+    runner._verify_rows(verifier, block)
+    for state, previous in zip(
+        runner.conv_states.values(), before_verification, strict=True
+    ):
+        np.testing.assert_array_equal(state.numpy(), previous)
+    runner._commit_verified_rows(verifier, block)
+    after_commit = runner.decode(tokens[-1]).numpy()
+    np.testing.assert_allclose(after_commit, sequential[-1], atol=2e-3, rtol=5e-2)
+
     mtp = create_text_runner(
         tmp_path, cache_capacity=16, prefill_chunk_size=8, use_mtp=True
     )

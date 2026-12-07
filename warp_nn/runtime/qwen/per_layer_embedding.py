@@ -165,7 +165,7 @@ class Qwen4PerLayerEmbedding:
         self.project = (key, value, *operations[:2])
         self.normalize_gated = operations[-1:]
 
-    def execute(self):
+    def execute(self, *, advance_conv_state=True):
         tensors = self.tensors
         residual = tensors["residual"]
         execute_operations(self.project, tensors, self.shapes, self.device)
@@ -191,6 +191,7 @@ class Qwen4PerLayerEmbedding:
             tensors["convolved"],
             False,
             self.dilation,
+            advance_state=advance_conv_state,
         )
         wp.launch(
             _add_embedding_update,
