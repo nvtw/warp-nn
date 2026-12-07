@@ -1068,6 +1068,9 @@ class QwenVisionRunner:
                     device=self.device,
                 )
                 output = converted
+            elif len(prompt.media) > 1:
+                # A fixed-grid encoder plan reuses its output on the next image.
+                output = wp.clone(output)
             encoded.append(output)
 
         logits = None

@@ -186,6 +186,35 @@ def test_tiny_qwen_multimodal_prefill_and_graph_replay(tmp_path):
     assert runner.sequence_length == 3
     assert runner.rope_delta == -1
 
+    second_media = preprocess_qwen_media(
+        np.ones((32, 32, 3), dtype=np.uint8),
+        minimum_pixels=32 * 32,
+        maximum_pixels=32 * 32,
+    )
+    scratch = wp.empty(
+        (1, runner.hidden_size), dtype=runner.dtype, device=runner.device
+    )
+
+    class _ReusingEncoder:
+        def encode(self, item):
+            scratch.fill_(1 if item is media else 2)
+            return scratch
+
+    runner._vision_encoder_instance = _ReusingEncoder()
+    stage = runner._run_multimodal_chunk
+    values = []
+
+    def record_vision(plan, ids):
+        images = plan.visual_indices.numpy() >= 0
+        values.extend(plan.visual_embeddings.numpy()[images, 0])
+        return stage(plan, ids)
+
+    runner._run_multimodal_chunk = record_vision
+    runner.prefill_multimodal(
+        QwenMultimodalPrompt((1, 2, 3), (media, second_media), (0, 1), positions, -1)
+    )
+    assert values == [1, 2]
+
 
 def test_qwen_runner_lazily_constructs_real_vision_encoder(monkeypatch):
     sentinel = object()
