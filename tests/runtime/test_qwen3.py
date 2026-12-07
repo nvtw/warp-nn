@@ -298,6 +298,19 @@ def test_qwen_tool_template_and_parser(tmp_path):
     assert calls == [{"name": "read", "arguments": {"path": "README.md"}}]
 
 
+class _ConsoleTokenizer:
+    eos_token_id = 0
+
+    def generation_prefix(self, enable_thinking):
+        return ""
+
+    def token_bytes(self, token_id, skip_special_tokens=False):
+        return str(token_id).encode()
+
+    def decode(self, token_ids, skip_special_tokens=False):
+        return "".join(map(str, token_ids))
+
+
 def test_console_generation_streams_text_and_hides_tool_markup(capsys):
     class Runner:
         def __init__(self):
@@ -314,9 +327,7 @@ def test_console_generation_streams_text_and_hides_tool_markup(capsys):
         def decode(self, token_id):
             return {1: 2, 2: 0}[token_id]
 
-    class Tokenizer:
-        eos_token_id = 0
-
+    class Tokenizer(_ConsoleTokenizer):
         pieces = {
             1: b"Checking. <tool_",
             2: b"call>\n<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n</tool_call>",
@@ -334,18 +345,19 @@ def test_console_generation_streams_text_and_hides_tool_markup(capsys):
             return parse_qwen_tool_calls(text)
 
     cached_ids = []
-    generated, text, calls = _generate(
+    generated, message, calls = _generate(
         Runner(), Tokenizer(), 1, 4, 0.0, cached_ids, "<tool_call>"
     )
     assert capsys.readouterr().out == "Checking. "
     assert generated == [1, 2, 0]
     assert cached_ids == [1, 2]
-    assert text == "Checking."
+    assert message["content"] == "Checking."
+    assert message["_raw_token_ids"] == generated
     assert calls == [{"name": "read_file", "arguments": {"path": "README.md"}}]
 
     runner = Runner()
     cached_ids = []
-    generated, text, calls = _generate(
+    generated, message, calls = _generate(
         runner,
         Tokenizer(),
         1,
@@ -360,7 +372,7 @@ def test_console_generation_streams_text_and_hides_tool_markup(capsys):
     assert runner.top_k_reads == 3
 
     cached_ids = []
-    generated, text, calls = _generate(
+    generated, message, calls = _generate(
         Runner(),
         Tokenizer(),
         1,
@@ -370,7 +382,7 @@ def test_console_generation_streams_text_and_hides_tool_markup(capsys):
         "<tool_call>",
         cancelled=lambda: True,
     )
-    assert (generated, text, calls, cached_ids) == ([], "", [], [])
+    assert (generated, message["content"], calls, cached_ids) == ([], "", [], [])
 
 
 def test_console_generation_uses_dflash_batches(capsys):
@@ -395,26 +407,17 @@ def test_console_generation_uses_dflash_batches(capsys):
             self.decoded.append(token_id)
             return 0
 
-    class Tokenizer:
-        eos_token_id = 0
-
-        def token_bytes(self, token_id, skip_special_tokens=False):
-            return str(token_id).encode()
-
-        def decode(self, token_ids, skip_special_tokens=False):
-            return "".join(map(str, token_ids))
-
     runner = Runner()
     cached_ids = []
-    generated, text, calls = _generate(
-        runner, Tokenizer(), 1, 5, 0.0, cached_ids, use_dflash=True
+    generated, message, calls = _generate(
+        runner, _ConsoleTokenizer(), 1, 5, 0.0, cached_ids, use_dflash=True
     )
 
     assert capsys.readouterr().out == "1234"
     assert generated == [1, 2, 3, 4, 0]
     assert cached_ids == [1, 2, 3, 4]
     assert runner.decoded == [4]
-    assert (text, calls) == ("12340", [])
+    assert (message["content"], calls) == ("12340", [])
 
 
 def test_console_generation_uses_embedded_mtp(capsys):
@@ -434,26 +437,17 @@ def test_console_generation_uses_embedded_mtp(capsys):
             self.decoded.append(token_id)
             return 0
 
-    class Tokenizer:
-        eos_token_id = 0
-
-        def token_bytes(self, token_id, skip_special_tokens=False):
-            return str(token_id).encode()
-
-        def decode(self, token_ids, skip_special_tokens=False):
-            return "".join(map(str, token_ids))
-
     runner = Runner()
     cached_ids = []
-    generated, text, calls = _generate(
-        runner, Tokenizer(), 1, 4, 0.0, cached_ids, use_mtp=True
+    generated, message, calls = _generate(
+        runner, _ConsoleTokenizer(), 1, 4, 0.0, cached_ids, use_mtp=True
     )
 
     assert capsys.readouterr().out == "123"
     assert generated == [1, 2, 3, 0]
     assert cached_ids == [1, 2, 3]
     assert runner.decoded == [3]
-    assert (text, calls) == ("1230", [])
+    assert (message["content"], calls) == ("1230", [])
 
 
 def test_console_generation_hides_reasoning(capsys):
@@ -464,8 +458,7 @@ def test_console_generation_hides_reasoning(capsys):
         def decode(self, token_id):
             return {1: 2, 2: 0}[token_id]
 
-    class Tokenizer:
-        eos_token_id = 0
+    class Tokenizer(_ConsoleTokenizer):
         pieces = {1: b"private reasoning", 2: b"</think>\n\nFinal answer"}
 
         def token_bytes(self, token_id, skip_special_tokens=False):
@@ -497,8 +490,7 @@ def test_console_generation_streams_channel_filtered_answer(capsys):
             del final
             return "" if text == "private reasoning" else text
 
-    class Tokenizer:
-        eos_token_id = 0
+    class Tokenizer(_ConsoleTokenizer):
         pieces = {1: b"private reasoning", 2: b"Final answer"}
 
         def stream_filter(self):
@@ -511,12 +503,12 @@ def test_console_generation_streams_channel_filtered_answer(capsys):
             del token_ids, skip_special_tokens
             return "Final answer"
 
-    generated, text, _ = _generate(
+    generated, message, _ = _generate(
         Runner(), Tokenizer(), 1, 4, 0.0, [], hide_reasoning=True
     )
 
     assert generated == [1, 2, 0]
-    assert text == "Final answer"
+    assert message["content"] == "Final answer"
     assert capsys.readouterr().out == "Thinking…\nFinal answer"
 
 
@@ -528,9 +520,7 @@ def test_console_generation_reports_hidden_reasoning_progress(capsys, monkeypatc
         def decode(self, token_id):
             return 0 if token_id == 33 else token_id + 1
 
-    class Tokenizer:
-        eos_token_id = 0
-
+    class Tokenizer(_ConsoleTokenizer):
         def token_bytes(self, token_id, skip_special_tokens=False):
             return b"</think>Done" if token_id == 33 else b"x"
 
@@ -551,9 +541,7 @@ def test_console_generation_stops_exact_repetition(capsys):
         def decode(self, token_id):
             return token_id % 64 + 1
 
-    class Tokenizer:
-        eos_token_id = 0
-
+    class Tokenizer(_ConsoleTokenizer):
         def token_bytes(self, token_id, skip_special_tokens=False):
             return bytes((token_id,))
 
