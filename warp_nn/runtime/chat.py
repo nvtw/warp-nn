@@ -264,13 +264,20 @@ class ReasoningStream:
         self._tail = ""
         self._trim = True
 
-    def feed(self, text: str, *, final: bool = False) -> str:
+    def feed(
+        self, text: str, *, final: bool = False, reasoning_end: bool | None = None
+    ) -> str:
         if not self.complete:
-            self._tail += text
-            _, marker, text = self._tail.partition("</think>")
-            if not marker:
-                self._tail = "" if final else self._tail[-7:]
-                return ""
+            if reasoning_end is None:
+                self._tail += text
+                _, marker, text = self._tail.partition("</think>")
+                if not marker:
+                    self._tail = "" if final else self._tail[-7:]
+                    return ""
+            else:
+                if not reasoning_end:
+                    return ""
+                text = ""
             self._tail = ""
             self.complete = True
         if self._trim:

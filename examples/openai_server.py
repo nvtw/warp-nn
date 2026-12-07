@@ -179,8 +179,8 @@ def main(argv=None, *, qwen_dflash=False):
     )
     parser.add_argument(
         "--reasoning-effort",
-        choices=("low", "medium", "xhigh"),
-        help="Qwen3.8 thinking depth (default: medium)",
+        choices=("low", "medium", "high", "xhigh"),
+        help="Set the model's reasoning effort",
     )
     parser.add_argument("--temperature", type=float)
     parser.add_argument("--top-p", type=float)

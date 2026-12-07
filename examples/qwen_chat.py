@@ -164,6 +164,8 @@ def _generate(
     reasoning_filter = (
         ReasoningStream() if hide_reasoning and stream_filter is None else None
     )
+    reasoning_end = getattr(tokenizer, "reasoning_end_token_id", None)
+    tool_start = getattr(tokenizer, "tool_call_start_token_id", None)
     for token_id in stream:
         generated.append(token_id)
         if is_eos_token(tokenizer, token_id):
@@ -182,7 +184,12 @@ def _generate(
         if stream_filter:
             text = stream_filter.feed(text)
         if reasoning_filter:
-            text = reasoning_filter.feed(text)
+            text = reasoning_filter.feed(
+                text,
+                reasoning_end=token_id == reasoning_end
+                if reasoning_end is not None
+                else None,
+            )
         if not reasoning_complete:
             if text:
                 reasoning_complete = True
@@ -193,7 +200,9 @@ def _generate(
         if text:
             if tool_started:
                 pending += text
-            elif tool_marker:
+            elif tool_marker and token_id == tool_start:
+                pending, tool_started = text, True
+            elif tool_marker and tool_start is None:
                 text, pending, tool_started = split_tool_prefix(
                     pending + text, tool_marker
                 )
@@ -210,24 +219,36 @@ def _generate(
         tail = reasoning_filter.feed(tail, final=True)
     if tool_started:
         pending += tail
-    elif tool_marker:
+    elif tool_marker and tool_start is None:
         text, pending, tool_started = split_tool_prefix(pending + tail, tool_marker)
         print(text, end="", flush=True)
     else:
         print(tail, end="", flush=True)
-    response = tokenizer.decode(generated, skip_special_tokens=True)
-    text, calls = (
-        tokenizer.parse_tool_calls(
-            response, **({"tools": tools} if tools is not None else {})
+    parse_tokens = getattr(tokenizer, "parse_response_tokens", None)
+    if parse_tokens:
+        text, reasoning, calls = parse_tokens(
+            generated, enable_thinking=hide_reasoning, tools=tools
         )
-        if tool_marker
-        else (response, [])
-    )
+        message = {"role": "assistant", "content": text, "reasoning_content": reasoning}
+    else:
+        response = tokenizer.decode(generated, skip_special_tokens=True)
+        text, calls = (
+            tokenizer.parse_tool_calls(
+                response, **({"tools": tools} if tools is not None else {})
+            )
+            if tool_marker
+            else (response, [])
+        )
+        message = {
+            "role": "assistant",
+            "content": tokenizer.generation_prefix(hide_reasoning) + text,
+        }
+    message["_raw_token_ids"] = list(generated)
     if pending and not calls:
         print(pending, end="", flush=True)
     if repetitive:
         print("\n[Stopped repetitive output; retry the request.]", flush=True)
-    return generated, text, calls
+    return generated, message, calls
 
 
 def _show_tool_result(result):
@@ -401,8 +422,8 @@ def main(argv=None, *, coding_agent=False):
     )
     parser.add_argument(
         "--reasoning-effort",
-        choices=("low", "medium", "xhigh"),
-        help="Qwen3.8 thinking depth (default: medium)",
+        choices=("low", "medium", "high", "xhigh"),
+        help="Set the model's reasoning effort",
     )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument(
@@ -855,7 +876,7 @@ def main(argv=None, *, coding_agent=False):
                     if args.max_new_tokens is None
                     else min(args.max_new_tokens, cache_limit)
                 )
-                generated, response, calls = _generate(
+                generated, message, calls = _generate(
                     runner,
                     tokenizer,
                     logits,
@@ -897,9 +918,6 @@ def main(argv=None, *, coding_agent=False):
                 if not completed:
                     break
                 if not calls:
-                    history_response = tokenizer.generation_prefix(thinking) + response
-                    message = {"role": "assistant", "content": history_response}
-                    message["_raw_token_ids"] = list(generated)
                     messages.append(message)
                     save_session()
                     break
@@ -916,14 +934,8 @@ def main(argv=None, *, coding_agent=False):
                             "function": {"name": call["name"], "arguments": arguments},
                         }
                     )
-                history_response = tokenizer.generation_prefix(thinking) + response
                 assistant_index = len(messages)
-                message = {
-                    "role": "assistant",
-                    "content": history_response,
-                    "tool_calls": tool_calls,
-                }
-                message["_raw_token_ids"] = list(generated)
+                message["tool_calls"] = tool_calls
                 messages.append(message)
                 save_session()
                 for call, tool_call in zip(calls, tool_calls):
@@ -937,10 +949,13 @@ def main(argv=None, *, coding_agent=False):
                     )
                     if cancel.cancelled.is_set():
                         del messages[assistant_index:]
-                        if response:
-                            messages.append(
-                                {"role": "assistant", "content": history_response}
-                            )
+                        content = message["content"].removeprefix(
+                            tokenizer.generation_prefix(thinking)
+                        )
+                        if content or message.get("reasoning_content"):
+                            message.pop("tool_calls", None)
+                            message.pop("_raw_token_ids", None)
+                            messages.append(message)
                         cached_ids.clear()
                         cached_media_count = 0
                         chat_encoder.reset()

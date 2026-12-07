@@ -290,10 +290,11 @@ class ChatCompletions:
         if reasoning_effort is not None and reasoning_effort not in (
             "low",
             "medium",
+            "high",
             "xhigh",
         ):
             raise APIError(
-                "reasoning_effort must be low, medium, or xhigh",
+                "reasoning_effort must be low, medium, high, or xhigh",
                 param="reasoning_effort",
             )
         temperature, top_p, top_k, presence_penalty, seed = self._sampling_parameters(
@@ -322,6 +323,8 @@ class ChatCompletions:
             else None
         )
         tool_marker = self.tokenizer.tool_call_start if tools else None
+        tool_start = getattr(self.tokenizer, "tool_call_start_token_id", None)
+        reasoning_end = getattr(self.tokenizer, "reasoning_end_token_id", None)
         pending = ""
         tool_started = bool(tools) and not tool_marker
         reasoning_pending = ""
@@ -329,13 +332,15 @@ class ChatCompletions:
 
         response_started = False
 
-        def emit_content(text: str):
+        def emit_content(text: str, token_id=None):
             nonlocal pending, tool_started
             if emit is None or not text:
                 return
             if tool_started:
                 pending += text
-            elif tool_marker:
+            elif tool_marker and token_id is not None and token_id == tool_start:
+                pending, tool_started = text, True
+            elif tool_marker and tool_start is None:
                 text, pending, tool_started = split_tool_prefix(
                     pending + text, tool_marker
                 )
@@ -344,10 +349,18 @@ class ChatCompletions:
             else:
                 emit(self._chunk(completion_id, created, {"content": text}))
 
-        def emit_text(text: str, final: bool = False):
+        def emit_text(text: str, final: bool = False, token_id=None):
             nonlocal reasoning_pending, reasoning_done
             if reasoning_done:
-                emit_content(text)
+                emit_content(text, token_id)
+                return
+            if reasoning_end is not None:
+                if token_id == reasoning_end:
+                    reasoning_done = True
+                elif emit is not None and text:
+                    emit(
+                        self._chunk(completion_id, created, {"reasoning_content": text})
+                    )
                 return
             text = reasoning_pending + text
             before, marker, after = text.partition("</think>")
@@ -463,7 +476,7 @@ class ChatCompletions:
                 )
                 if stream_filter:
                     text = stream_filter.feed(text)
-                emit_text(text)
+                emit_text(text, token_id=token_id)
             cached_completion = (
                 generated[:-1]
                 if generated and is_eos_token(self.tokenizer, generated[-1])
@@ -478,15 +491,21 @@ class ChatCompletions:
             tail = stream_filter.feed(tail, final=True)
         emit_text(tail, final=True)
 
-        decoded = self.tokenizer.decode(generated, skip_special_tokens=True)
-        text, reasoning = (
-            (decoded, None)
-            if stream_filter
-            else split_reasoning(decoded, enable_thinking)
-        )
-        text, tool_calls = self.tokenizer.parse_tool_calls(
-            text, **({"tools": tools} if tools else {})
-        )
+        parse_tokens = getattr(self.tokenizer, "parse_response_tokens", None)
+        if parse_tokens:
+            text, reasoning, tool_calls = parse_tokens(
+                generated, enable_thinking=enable_thinking, tools=tools
+            )
+        else:
+            decoded = self.tokenizer.decode(generated, skip_special_tokens=True)
+            text, reasoning = (
+                (decoded, None)
+                if stream_filter
+                else split_reasoning(decoded, enable_thinking)
+            )
+            text, tool_calls = self.tokenizer.parse_tool_calls(
+                text, **({"tools": tools} if tools else {})
+            )
         finish_reason = (
             "tool_calls"
             if tool_calls

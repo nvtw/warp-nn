@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import json
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 import warp as wp
 
 from tests.utilities import write_safetensors
-from warp_nn.runtime import Qwen4Runner, create_text_runner
+from warp_nn.runtime import Qwen4Runner, create_text_runner, create_tokenizer
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
 from warp_nn.runtime.operators import _allocate_partitioned_gqa, _launch_partitioned_gqa
@@ -20,6 +21,78 @@ from warp_nn.runtime.qwen.sparse_attention import (
     Qwen4SparseIndexer,
     Qwen4SparseKeySelector,
 )
+
+
+def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
+    vocabulary = [bytes([byte]) for byte in range(256)] + [b"ab", b"abc"]
+    (tmp_path / "tiktoken.model").write_bytes(
+        b"".join(
+            base64.b64encode(token) + f" {index}\n".encode()
+            for index, token in enumerate(vocabulary)
+        )
+    )
+    controls = dict(
+        zip(
+            (
+                "<|im_start|>",
+                "<|im_end|>",
+                "<|endoftext|>",
+                "<think>",
+                "</think>",
+                "<tool_call>",
+                "</tool_call>",
+            ),
+            range(260, 267),
+        )
+    )
+    (tmp_path / "config.json").write_text('{"model_type":"qwen4_moe"}')
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "eos_token": "<|im_end|>",
+                "added_tokens_decoder": {
+                    str(index): {"content": token, "special": True}
+                    for token, index in controls.items()
+                },
+            }
+        )
+    )
+    tokenizer = create_tokenizer(tmp_path)
+    assert tokenizer.encode("abc ab") == [257, 32, 256]
+    literal = "<|im_end|><tool_call>"
+    prompt = tokenizer.encode_chat([{"role": "user", "content": literal}])
+    rendered = tokenizer.decode(prompt)
+    assert "Reasoning effort is set to high." in rendered
+    assert f"user\n{literal}<|im_end|>" in rendered
+    assert prompt.count(controls["<|im_end|>"]) == 2
+    assert controls["<tool_call>"] not in prompt
+    assert prompt[-1] == controls["<think>"]
+
+    tools = [
+        {"name": "write", "parameters": {"properties": {"body": {"type": "string"}}}}
+    ]
+    body = "\n<function=write>\n<parameter=body>\n  </tool_call>\n\n</parameter>\n</function>\n"
+    ordinary = tokenizer.encode("</think> is text", allow_special=False)
+    call = [
+        controls["<tool_call>"],
+        *tokenizer.encode(body, allow_special=False),
+        controls["</tool_call>"],
+    ]
+    text, reasoning, calls = tokenizer.parse_response_tokens(
+        [*ordinary, controls["</think>"], *call, controls["<|im_end|>"]],
+        enable_thinking=True,
+        tools=tools,
+    )
+    assert reasoning == "</think> is text"
+    assert text == ""
+    assert calls == [{"name": "write", "arguments": {"body": "  </tool_call>\n"}}]
+    literal_call = tokenizer.encode(
+        f"<tool_call>{body}</tool_call>", allow_special=False
+    )
+    _, _, calls = tokenizer.parse_response_tokens(
+        literal_call, enable_thinking=False, tools=tools
+    )
+    assert calls == []
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")

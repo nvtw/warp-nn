@@ -55,6 +55,7 @@ from warp_nn.runtime.qwen.qwen3 import Qwen3OnnxRunner, sample_token
 from warp_nn.runtime.tokenizers import Qwen3Tokenizer, parse_qwen_tool_calls
 from warp_nn.runtime.qwen.qwen35 import Qwen35Runner
 from warp_nn.runtime.qwen.qwen4 import Qwen4Runner
+from warp_nn.runtime.qwen.tokenizer import Qwen4Tokenizer
 from warp_nn.runtime.qwen.vision import (
     QwenMultimodalProcessor,
     QwenMultimodalPrompt,
@@ -114,6 +115,13 @@ def create_tokenizer(path):
     )
     if config is not None and config.get("model_type") == "muse_glimmer":
         return MuseGlimmerTokenizer(directory)
+    if config is not None and config.get("model_type") in (
+        "qwen4_moe",
+        "qwen4_moe_text",
+    ):
+        return Qwen4Tokenizer(
+            directory, vocab_size=config.get("text_config", config).get("vocab_size")
+        )
     if (
         (directory / "tokenizer.json").is_file()
         or (directory / "vocab.json").is_file()
@@ -175,6 +183,7 @@ __all__ = [
     "Qwen3OnnxRunner",
     "Qwen35Runner",
     "Qwen4Runner",
+    "Qwen4Tokenizer",
     "Qwen3Tokenizer",
     "QwenMultimodalProcessor",
     "QwenMultimodalPrompt",

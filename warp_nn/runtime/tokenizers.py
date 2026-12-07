@@ -316,8 +316,8 @@ def _load_byte_bpe_files(directory: Path) -> dict:
     }
 
 
-class Qwen3Tokenizer:
-    """Dependency-free ByteLevel-BPE tokenizer for Qwen and Nemotron chat models."""
+class ByteLevelTokenizer:
+    """Dependency-free byte-level BPE shared by native text tokenizers."""
 
     tool_call_start = "<tool_call>"
 
@@ -355,6 +355,7 @@ class Qwen3Tokenizer:
             raise ValueError("ByteLevel-BPE merges must contain token pairs")
         self._merge_ranks = {tuple(pair): rank for rank, pair in enumerate(merge_pairs)}
         self._ignore_merges = bool(model.get("ignore_merges", False))
+        self._ranked_vocabulary = bool(model.get("ranked_vocabulary", False))
         pretokenizer = pretokenizer or data.get("_pretokenizer")
         self._pretokenize = {
             None: _pretokenize,
@@ -415,35 +416,32 @@ class Qwen3Tokenizer:
         )
         if not self.eos_token_ids:
             raise ValueError("Qwen3Tokenizer: generation_config has no EOS token")
-        template_path = (
-            directory / "chat_template.jinja" if directory is not None else None
-        )
-        template = data.get("chat_template", tokenizer_config.get("chat_template", ""))
-        if template_path is not None and template_path.is_file():
-            template = template_path.read_text(encoding="utf-8")
-        self._tool_dialect = "json" if "args-json-object" in template else "parameters"
-        self.supports_reasoning_effort = "reasoning_effort" in template
-        self.default_enable_thinking = (
-            self.supports_reasoning_effort or "set enable_thinking" in template
-        )
-        self._compact_empty_thinking = "<think></think>" in template
-        self._always_system_prompt = 'set system_message = ""' in template
+        self._configure_chat(data, tokenizer_config, directory)
+
+    def _configure_chat(self, data, tokenizer_config, directory):
+        pass
 
     @lru_cache(maxsize=8192)
     def _bpe(self, piece: str) -> tuple[str, ...]:
         if self._ignore_merges and piece in self._vocabulary:
             return (piece,)
+
+        def rank(pair):
+            if self._ranked_vocabulary:
+                return self._vocabulary.get(pair[0] + pair[1], len(self._vocabulary))
+            return self._merge_ranks.get(pair, len(self._merge_ranks))
+
+        missing_rank = len(
+            self._vocabulary if self._ranked_vocabulary else self._merge_ranks
+        )
         symbols = list(piece)
         while len(symbols) > 1:
             candidates = {
                 (symbols[index], symbols[index + 1])
                 for index in range(len(symbols) - 1)
             }
-            pair = min(
-                candidates,
-                key=lambda item: self._merge_ranks.get(item, len(self._merge_ranks)),
-            )
-            if pair not in self._merge_ranks:
+            pair = min(candidates, key=rank)
+            if rank(pair) == missing_rank:
                 break
             merged = []
             index = 0
@@ -460,13 +458,13 @@ class Qwen3Tokenizer:
             symbols = merged
         return tuple(symbols)
 
-    def encode(self, text: str) -> list[int]:
-        """Encode text, recognizing Qwen's added control tokens."""
+    def encode(self, text: str, *, allow_special: bool = True) -> list[int]:
+        """Encode text with optional recognition of added control tokens."""
         token_ids = []
-        for chunk in self._added_pattern.split(text):
+        for chunk in self._added_pattern.split(text) if allow_special else (text,):
             if not chunk:
                 continue
-            if chunk in self._added_tokens:
+            if allow_special and chunk in self._added_tokens:
                 token_ids.append(self._added_tokens[chunk])
                 continue
             if self._normalize_nfc:
@@ -526,6 +524,31 @@ class Qwen3Tokenizer:
             "top_k": 20,
             "presence_penalty": 0.0 if enable_thinking else 1.5,
         }
+
+    def parse_tool_calls(
+        self, text: str, *, tools=None
+    ) -> tuple[str, list[dict[str, object]]]:
+        """Extract structured function calls from Qwen assistant text."""
+        return parse_qwen_tool_calls(text, tools=tools)
+
+
+class Qwen3Tokenizer(ByteLevelTokenizer):
+    """Chat template rendering for Qwen3 and related ByteLevel-BPE models."""
+
+    def _configure_chat(self, data, tokenizer_config, directory):
+        template = data.get("chat_template", tokenizer_config.get("chat_template", ""))
+        template_path = (
+            directory / "chat_template.jinja" if directory is not None else None
+        )
+        if template_path is not None and template_path.is_file():
+            template = template_path.read_text(encoding="utf-8")
+        self._tool_dialect = "json" if "args-json-object" in template else "parameters"
+        self.supports_reasoning_effort = "reasoning_effort" in template
+        self.default_enable_thinking = (
+            self.supports_reasoning_effort or "set enable_thinking" in template
+        )
+        self._compact_empty_thinking = "<think></think>" in template
+        self._always_system_prompt = 'set system_message = ""' in template
 
     def format_chat(
         self,
@@ -697,12 +720,6 @@ class Qwen3Tokenizer:
         """Format and encode a chat prompt."""
         return self.encode(self.format_chat(messages, **kwargs))
 
-    def parse_tool_calls(
-        self, text: str, *, tools=None
-    ) -> tuple[str, list[dict[str, object]]]:
-        """Extract structured function calls from Qwen assistant text."""
-        return parse_qwen_tool_calls(text, tools=tools)
-
 
 def _format_tool_value(value: object) -> str:
     if isinstance(value, str):
@@ -732,48 +749,46 @@ def parse_qwen_tool_calls(
     calls = []
     spans = []
     pattern = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
-    function_pattern = re.compile(r"<function=([^>\n]+)>\s*(.*?)</function>", re.DOTALL)
-    parameter_pattern = re.compile(r"<parameter=([^>\n]+)>(.*?)</parameter>", re.DOTALL)
     for match in pattern.finditer(text):
-        body = match.group(1).strip()
-        if body.startswith("{"):
-            try:
-                call = json.loads(body)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(call, Mapping) or not isinstance(call.get("name"), str):
-                continue
-            arguments = call.get("arguments", {})
-            if not isinstance(arguments, Mapping):
-                continue
-            calls.append({"name": call["name"], "arguments": dict(arguments)})
+        call = _parse_qwen_tool_body(match.group(1), string_parameters)
+        if call is not None:
+            calls.append(call)
             spans.append(match.span())
-            continue
-        function = function_pattern.fullmatch(body)
-        if function is None:
-            continue
-        arguments = {}
-        for parameter in parameter_pattern.finditer(function.group(2)):
-            value = parameter.group(2)
-            # The template wraps each value in one newline. Preserve the
-            # value's own indentation and trailing newlines for exact file edits.
-            if value.startswith("\r\n"):
-                value = value[2:]
-            elif value.startswith("\n"):
-                value = value[1:]
-            if value.endswith("\r\n"):
-                value = value[:-2]
-            elif value.endswith("\n"):
-                value = value[:-1]
-            name = parameter.group(1).strip()
-            if name not in string_parameters.get(function.group(1).strip(), ()):
-                try:
-                    value = json.loads(value)
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            arguments[name] = value
-        calls.append({"name": function.group(1).strip(), "arguments": arguments})
-        spans.append(match.span())
     for start, end in reversed(spans):
         text = text[:start] + text[end:]
     return text.strip(), calls
+
+
+def _parse_qwen_tool_body(body, string_parameters):
+    body = body.strip()
+    if body.startswith("{"):
+        try:
+            call = json.loads(body)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(call, Mapping) or not isinstance(call.get("name"), str):
+            return None
+        arguments = call.get("arguments", {})
+        if not isinstance(arguments, Mapping):
+            return None
+        return {"name": call["name"], "arguments": dict(arguments)}
+    function = re.fullmatch(r"<function=([^>\n]+)>\s*(.*?)</function>", body, re.DOTALL)
+    if function is None:
+        return None
+    function_name = function.group(1).strip()
+    arguments = {}
+    for parameter in re.finditer(
+        r"<parameter=([^>\n]+)>(.*?)</parameter>", function.group(2), re.DOTALL
+    ):
+        value = parameter.group(2)
+        # Remove the framing newlines and preserve whitespace inside arguments.
+        value = value[2:] if value.startswith("\r\n") else value.removeprefix("\n")
+        value = value[:-2] if value.endswith("\r\n") else value.removesuffix("\n")
+        name = parameter.group(1).strip()
+        if name not in string_parameters.get(function_name, ()):
+            try:
+                value = json.loads(value)
+            except (json.JSONDecodeError, TypeError):
+                pass
+        arguments[name] = value
+    return {"name": function_name, "arguments": arguments}
