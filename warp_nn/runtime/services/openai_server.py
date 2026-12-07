@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+import base64
 import codecs
 import copy
 import json
+import struct
 import threading
 import time
 import uuid
+import zlib
 from collections.abc import Callable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -26,6 +29,7 @@ from warp_nn.runtime.chat import (
     split_reasoning,
     split_tool_prefix,
 )
+from warp_nn.runtime.formats.image import decode_png_rgb8
 from warp_nn.runtime.services.batching import (
     BatchRequest,
     ContinuousBatchScheduler,
@@ -108,7 +112,27 @@ def _text_content(content: object, param: str) -> str | None:
     raise APIError("Message content must be text", param=param)
 
 
-def _messages(value: object) -> list[dict[str, object]]:
+def _image_content(content, param):
+    parts = []
+    for part in content:
+        if isinstance(part, Mapping) and part.get("type") == "image_url":
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, Mapping) else None
+            prefix = "data:image/png;base64,"
+            if not isinstance(url, str) or not url.startswith(prefix):
+                raise APIError("image_url must contain a PNG data URL", param=param)
+            try:
+                data = base64.b64decode(url[len(prefix) :], validate=True)
+                pixels = decode_png_rgb8(data, maximum_pixels=16_777_216)
+            except (ValueError, struct.error, zlib.error) as error:
+                raise APIError("Invalid PNG image", param=param) from error
+            parts.append({"type": "image", "image": pixels})
+        else:
+            parts.append({"type": "text", "text": _text_content([part], param)})
+    return parts
+
+
+def _messages(value: object, *, allow_images=False) -> list[dict[str, object]]:
     if not isinstance(value, list) or not value:
         raise APIError("messages must be a non-empty array", param="messages")
     result = []
@@ -122,9 +146,20 @@ def _messages(value: object) -> list[dict[str, object]]:
         ):
             raise APIError("Invalid message role", param=f"messages.{index}.role")
         item = dict(message)
-        item["content"] = _text_content(
-            item.get("content"), f"messages.{index}.content"
-        )
+        content = item.get("content")
+        param = f"messages.{index}.content"
+        if (
+            allow_images
+            and item["role"] == "user"
+            and isinstance(content, list)
+            and any(
+                isinstance(part, Mapping) and part.get("type") == "image_url"
+                for part in content
+            )
+        ):
+            item["content"] = _image_content(content, param)
+        else:
+            item["content"] = _text_content(content, param)
         if item["content"] is None and item["role"] != "assistant":
             raise APIError(
                 "Only assistant messages may have null content",
@@ -169,10 +204,12 @@ class ChatCompletions:
         max_batch_size: int = 1,
         batch_wait_ms: float = 2.0,
         use_dflash: bool = False,
+        multimodal_processor=None,
     ):
         if use_dflash and max_batch_size != 1:
             raise ValueError("DFlash currently requires max_batch_size=1")
         self.use_dflash = use_dflash
+        self.multimodal_processor = multimodal_processor
         self.model = model
         self.runner = runner
         self.tokenizer = tokenizer
@@ -264,7 +301,10 @@ class ChatCompletions:
             raise APIError("Only n=1 is supported", param="n")
         if request.get("stop") not in (None, [], ""):
             raise APIError("Custom stop sequences are not supported", param="stop")
-        messages = _messages(request.get("messages"))
+        messages = _messages(
+            request.get("messages"), allow_images=self.multimodal_processor is not None
+        )
+        has_images = any(isinstance(message["content"], list) for message in messages)
         tools = request.get("tools")
         if tools is not None and not isinstance(tools, list):
             raise APIError("tools must be an array", param="tools")
@@ -400,7 +440,11 @@ class ChatCompletions:
             self._continuation = None
             canonical_prefix = None
             suffix = None
-            if continuation is not None and controls == continuation[2]:
+            if (
+                not has_images
+                and continuation is not None
+                and controls == continuation[2]
+            ):
                 prior_messages, assistant = continuation[:2]
                 assistant_index = len(prior_messages)
                 if (
@@ -418,13 +462,20 @@ class ChatCompletions:
                     "reasoning_effort": reasoning_effort,
                     "preserve_thinking": preserve_thinking,
                 }
-                prompt_ids = (
-                    self._chat_encoder.encode_continuation(
+                multimodal_prompt = None
+                if has_images:
+                    multimodal_prompt = self.multimodal_processor.encode_chat(
+                        messages, **encoding_kwargs
+                    )
+                    prompt_ids = multimodal_prompt.token_ids
+                elif canonical_prefix is not None:
+                    prompt_ids = self._chat_encoder.encode_continuation(
                         canonical_prefix, suffix, **encoding_kwargs
                     )
-                    if canonical_prefix is not None
-                    else self._chat_encoder.encode_chat(messages, **encoding_kwargs)
-                )
+                else:
+                    prompt_ids = self._chat_encoder.encode_chat(
+                        messages, **encoding_kwargs
+                    )
             except (KeyError, TypeError, ValueError) as error:
                 raise APIError(str(error), param="messages") from error
             available = self.runner.cache_capacity - len(prompt_ids)
@@ -437,7 +488,9 @@ class ChatCompletions:
             request_max_tokens = min(max_tokens, available)
             cached_prefix = self._cached_ids
             self._cached_ids = []
-            if (
+            if multimodal_prompt is not None:
+                logits = self.runner.prefill_multimodal(multimodal_prompt)
+            elif (
                 cached_prefix
                 and len(cached_prefix) < len(prompt_ids)
                 and prompt_ids[: len(cached_prefix)] == cached_prefix
@@ -483,9 +536,12 @@ class ChatCompletions:
                 else generated
             )
             self._cached_ids = (
-                [] if generation.pending else [*prompt_ids, *cached_completion]
+                []
+                if generation.pending or has_images
+                else [*prompt_ids, *cached_completion]
             )
-            self._chat_encoder.extend_raw(generated)
+            if not has_images:
+                self._chat_encoder.extend_raw(generated)
         tail = decoder.decode(b"", final=True)
         if stream_filter:
             tail = stream_filter.feed(tail, final=True)
@@ -533,7 +589,7 @@ class ChatCompletions:
                 }
                 for call in tool_calls
             ]
-        if generated and is_eos_token(self.tokenizer, generated[-1]):
+        if not has_images and generated and is_eos_token(self.tokenizer, generated[-1]):
             with self.lock:
                 if self._cache_serial == cache_serial:
                     self._continuation = (

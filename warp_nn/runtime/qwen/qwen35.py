@@ -24,11 +24,9 @@ from warp_nn.runtime.formats.gguf import (
 from warp_nn.runtime.kernels import (
     _concat_axis_kernel,
     _gather_rows_kernel,
-    _cast_kernel_for_dtypes,
     _get_gather_q8_0_rows_kernel,
     _get_gather_q2_k_rows_kernel,
     _overlay_embedding_rows_kernel,
-    _set_sequence_end,
 )
 from warp_nn.runtime.operators import (
     Operation,
@@ -51,6 +49,7 @@ from warp_nn.runtime.qwen.decoder import (
     _MTP_LONG_CONTEXT,
     _verification_attention_partitions,
 )
+from warp_nn.runtime.qwen.vision import QwenVisionRunner
 from warp_nn.utils.device import parse_device
 from warp_nn.runtime.autoregressive import AutoregressiveRunner, _PlanMemoryError
 
@@ -658,7 +657,7 @@ class Qwen35BatchDecoder(NativeBatchDecoder):
         super().__init__(runner, max_batch_size, _Qwen35Plan, "Qwen")
 
 
-class Qwen35Runner(AutoregressiveRunner):
+class Qwen35Runner(QwenVisionRunner, AutoregressiveRunner):
     """Run a Qwen 3.5-family text or multimodal checkpoint entirely with Warp."""
 
     def __init__(
@@ -1226,108 +1225,3 @@ class Qwen35Runner(AutoregressiveRunner):
     def create_batch_decoder(self, max_batch_size: int = 4) -> Qwen35BatchDecoder:
         """Allocate opt-in independent decode state without duplicating weights."""
         return Qwen35BatchDecoder(self, max_batch_size)
-
-    def _multimodal_plan_for_rows(self, rows: int) -> _Qwen35Plan:
-        plans = getattr(self, "_multimodal_plans", None)
-        if plans is None:
-            plans = self._multimodal_plans = {}
-        plan = plans.get(rows)
-        if plan is None:
-            self._require_lazy_plan_headroom(rows)
-            plan = plans[rows] = _Qwen35Plan(self, rows, external_embeddings=True)
-            plan._capture_ready = False
-            self._record_plan_storage(plan)
-        return plan
-
-    def _vision_encoder(self):
-        encoder = getattr(self, "_vision_encoder_instance", None)
-        if encoder is None:
-            from .vision import QwenVisionEncoder
-
-            encoder = self._vision_encoder_instance = QwenVisionEncoder(
-                self.model_path,
-                device=self.device,
-                cublas=self.cublas,
-                vision_path=self.vision_path,
-            )
-        return encoder
-
-    def prefill_multimodal(self, prompt) -> wp.array:
-        """Reset and prefill a :class:`QwenMultimodalPrompt` entirely on device."""
-        from .vision import QwenMultimodalPrompt
-
-        if not isinstance(prompt, QwenMultimodalPrompt):
-            raise TypeError("prefill_multimodal expects QwenMultimodalPrompt")
-        if not prompt.media:
-            return self.prefill(prompt.token_ids)
-        if len(prompt.token_ids) >= self.cache_capacity:
-            raise ValueError(
-                "Qwen multimodal prompt must leave room for one decoded token"
-            )
-        self.reset()
-        encoded = []
-        for media in prompt.media:
-            output = self._vision_encoder().encode(media)
-            if output.shape[1] != self.hidden_size:
-                raise ValueError(
-                    "vision encoder output does not match text hidden size"
-                )
-            if output.dtype != self.dtype:
-                converted = wp.empty(output.shape, dtype=self.dtype, device=self.device)
-                wp.launch(
-                    _cast_kernel_for_dtypes(output.dtype, self.dtype),
-                    dim=output.size,
-                    inputs=[output.flatten(), converted.flatten()],
-                    device=self.device,
-                )
-                output = converted
-            encoded.append(output)
-
-        logits = None
-        start = 0
-        while start < len(prompt.token_ids):
-            remaining = len(prompt.token_ids) - start
-            rows = min(self.prefill_chunk_size, 1 << (remaining.bit_length() - 1))
-            plan = self._multimodal_plan_for_rows(rows)
-            end = start + rows
-            plan.input_ids.assign(
-                np.asarray(prompt.token_ids[start:end], dtype=np.int64)[None, :]
-            )
-            plan.position_ids.assign(np.arange(start, end, dtype=np.int64)[None, :])
-            plan.rope_position_ids.assign(prompt.rope_positions[:, start:end])
-            source_indices = np.full(rows, -1, dtype=np.int32)
-            for media_index, (feature_start, media) in enumerate(
-                zip(prompt.feature_starts, prompt.media, strict=True)
-            ):
-                feature_end = feature_start + media.feature_count
-                overlap_start, overlap_end = (
-                    max(start, feature_start),
-                    min(end, feature_end),
-                )
-                if overlap_start >= overlap_end:
-                    continue
-                count = overlap_end - overlap_start
-                destination_row = overlap_start - start
-                source_row = overlap_start - feature_start
-                wp.copy(
-                    plan.visual_embeddings.flatten(),
-                    encoded[media_index].flatten(),
-                    dest_offset=destination_row * self.hidden_size,
-                    src_offset=source_row * self.hidden_size,
-                    count=count * self.hidden_size,
-                )
-                source_indices[destination_row : destination_row + count] = np.arange(
-                    destination_row, destination_row + count, dtype=np.int32
-                )
-            plan.visual_indices.assign(source_indices)
-            wp.launch(
-                _set_sequence_end,
-                dim=1,
-                inputs=[self.sequence_end, end - 1],
-                device=self.device,
-            )
-            logits = self._run(plan)
-            self.sequence_length = end
-            start = end
-        self.rope_delta = int(prompt.rope_delta)
-        return logits

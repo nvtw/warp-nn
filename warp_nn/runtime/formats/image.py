@@ -22,10 +22,10 @@ def _paeth(left: int, above: int, upper_left: int) -> int:
     return (left, above, upper_left)[int(np.argmin(distances))]
 
 
-def _load_png(path: Path) -> np.ndarray:
-    data = path.read_bytes()
+def decode_png_rgb8(data: bytes, label="PNG", *, maximum_pixels=None) -> np.ndarray:
+    """Decode non-interlaced 8-bit PNG bytes as RGB."""
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ValueError(f"'{path}' is not a PNG image")
+        raise ValueError(f"'{label}' is not a PNG image")
     offset = 8
     payload = []
     palette = None
@@ -35,7 +35,7 @@ def _load_png(path: Path) -> np.ndarray:
         kind = data[offset + 4 : offset + 8]
         chunk = data[offset + 8 : offset + 8 + length]
         if offset + 12 + length > len(data):
-            raise ValueError(f"PNG '{path}' is truncated")
+            raise ValueError(f"PNG '{label}' is truncated")
         if kind == b"IHDR":
             width, height, depth, color, compression, filtering, interlace = (
                 struct.unpack(">IIBBBBB", chunk)
@@ -50,7 +50,7 @@ def _load_png(path: Path) -> np.ndarray:
                 raise ValueError("only non-interlaced 8-bit PNG images are supported")
         elif kind == b"PLTE":
             if not chunk or len(chunk) % 3 or len(chunk) > 256 * 3:
-                raise ValueError(f"PNG {path!r} has an invalid palette")
+                raise ValueError(f"PNG {label!r} has an invalid palette")
             palette = np.frombuffer(chunk, dtype=np.uint8).reshape(-1, 3).copy()
         elif kind == b"IDAT":
             payload.append(chunk)
@@ -58,12 +58,18 @@ def _load_png(path: Path) -> np.ndarray:
             break
         offset += 12 + length
     if width is None or not payload:
-        raise ValueError(f"PNG '{path}' has no image data")
+        raise ValueError(f"PNG '{label}' has no image data")
+    if min(width, height) < 1 or (
+        maximum_pixels is not None and width * height > maximum_pixels
+    ):
+        raise ValueError(f"PNG '{label}' has unsupported dimensions")
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
     stride = width * channels
-    raw = zlib.decompress(b"".join(payload))
-    if len(raw) != height * (stride + 1):
-        raise ValueError(f"PNG '{path}' has an unexpected data size")
+    size = height * (stride + 1)
+    inflater = zlib.decompressobj()
+    raw = inflater.decompress(b"".join(payload), size + 1)
+    if len(raw) != size or not inflater.eof:
+        raise ValueError(f"PNG '{label}' has an unexpected data size")
     rows = np.empty((height, stride), dtype=np.uint8)
     cursor = 0
     previous = np.zeros(stride, dtype=np.uint8)
@@ -86,16 +92,16 @@ def _load_png(path: Path) -> np.ndarray:
             elif filter_type == 4:
                 scan[index] = (int(scan[index]) + _paeth(left, above, upper)) & 255
             elif filter_type != 0:
-                raise ValueError(f"PNG '{path}' uses invalid filter {filter_type}")
+                raise ValueError(f"PNG '{label}' uses invalid filter {filter_type}")
         rows[row] = scan
         previous = scan
     pixels = rows.reshape(height, width, channels)
     if color == 3:
         if palette is None:
-            raise ValueError(f"indexed PNG {path!r} has no palette")
+            raise ValueError(f"indexed PNG {label!r} has no palette")
         indices = pixels[..., 0]
         if int(indices.max(initial=0)) >= len(palette):
-            raise ValueError(f"indexed PNG {path!r} references a missing color")
+            raise ValueError(f"indexed PNG {label!r} references a missing color")
         return palette[indices].copy()
     if color in (0, 4):
         return np.repeat(pixels[..., :1], 3, axis=2)
@@ -107,7 +113,7 @@ def load_rgb_image(path: str | Path) -> np.ndarray:
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix == ".png":
-        return _load_png(path)
+        return decode_png_rgb8(path.read_bytes(), path)
     if suffix == ".npy":
         return np.asarray(np.load(path, allow_pickle=False))
     if suffix == ".npz":

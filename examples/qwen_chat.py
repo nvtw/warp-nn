@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Chat with a tested Qwen3.8, Muse-Glimmer, or Nemotron Omni checkpoint.
+"""Chat with a tested Qwen3.8, Qwen4, Muse-Glimmer, or Nemotron Omni checkpoint.
 
 Download the wanted Hugging Face repository to the standard local model root::
 
@@ -13,8 +13,9 @@ Download the wanted Hugging Face repository to the standard local model root::
     hf download nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 --local-dir ~/Models/warp-nn/nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16
     hf download nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4 --local-dir ~/Models/warp-nn/nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4
 
-Qwen vision uses ``mmproj-F16.gguf`` via ``--vision-path``; Nemotron Omni's
-image/audio/video encoders are included and enabled with ``--multimodal``.
+For Qwen3.8 vision, pass ``mmproj-F16.gguf`` via ``--vision-path``. Qwen4
+and Nemotron Omni include their own vision weights. Enable them with
+``--multimodal``.
 Run the locally installed BF16 Qwen3.8 model with sampled DFlash2 acceleration::
 
     .venv/bin/python examples/qwen_chat.py /home/twidmer/.lmstudio/models/unsloth/Qwen3.8-27B-GGUF --dflash-path /home/twidmer/.cache/huggingface/hub/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/50307d4c4cde6860d4eee73e2547cd786fe8e8a4 --reasoning-effort medium --cache-capacity 262144 --prefill-chunk-size 2048

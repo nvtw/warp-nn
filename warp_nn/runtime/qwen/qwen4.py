@@ -15,6 +15,7 @@ from warp_nn.runtime.autoregressive import AutoregressiveRunner
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import (
     _gather_rows_kernel,
+    _overlay_embedding_rows_kernel,
     _set_sequence_end,
     _update_conv_rows_state_kernel,
 )
@@ -34,6 +35,7 @@ from warp_nn.runtime.qwen.sparse_attention import (
     Qwen4SparseIndexer,
     Qwen4SparseKeySelector,
 )
+from warp_nn.runtime.qwen.vision import QwenVisionRunner
 from warp_nn.runtime.weights import cast_weight
 from warp_nn.utils.device import parse_device
 
@@ -52,7 +54,7 @@ class _Qwen4Plan(QwenDecoderPlan):
 
     decode_batch = mapped_state = False
 
-    def __init__(self, runner, rows, *, all_logits=False):
+    def __init__(self, runner, rows, *, all_logits=False, external_embeddings=False):
         self.runner = weakref.proxy(runner)
         self.rows, self.device, self.dtype = rows, runner.device, runner.dtype
         self.all_logits = all_logits
@@ -63,6 +65,12 @@ class _Qwen4Plan(QwenDecoderPlan):
         self.embedding = wp.empty(
             (1, rows, runner.hidden_size), dtype=self.dtype, device=self.device
         )
+        self.external_embeddings = external_embeddings
+        if external_embeddings:
+            self.visual_embeddings = wp.empty(
+                (rows, runner.hidden_size), dtype=self.dtype, device=self.device
+            )
+            self.visual_indices = wp.empty(rows, dtype=wp.int32, device=self.device)
         self.residual = wp.empty(
             (rows, runner.groups * runner.hidden_size),
             dtype=self.dtype,
@@ -214,6 +222,17 @@ class _Qwen4Plan(QwenDecoderPlan):
             inputs=[self.runner.weights[_EMBED], self.input_ids, self.embedding],
             device=self.device,
         )
+        if self.external_embeddings:
+            wp.launch(
+                _overlay_embedding_rows_kernel,
+                dim=self.visual_embeddings.shape,
+                inputs=[
+                    self.embedding.reshape(self.visual_embeddings.shape),
+                    self.visual_embeddings,
+                    self.visual_indices,
+                ],
+                device=self.device,
+            )
         wp.launch(
             _repeat_embedding,
             self.residual.shape,
@@ -262,7 +281,7 @@ class _Qwen4Plan(QwenDecoderPlan):
                 indexer.update_tail(self.runner.sequence_end, rows)
 
 
-class Qwen4Runner(AutoregressiveRunner):
+class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
     """Load a Qwen4 MoE checkpoint and run native CUDA text generation."""
 
     centered_norm_scales = True
@@ -276,8 +295,10 @@ class Qwen4Runner(AutoregressiveRunner):
         prefill_chunk_size=None,
         use_cublas=True,
         rope_scaling=None,
+        vision_path=None,
     ):
         self.model_path = Path(path)
+        self.vision_path = vision_path
         directory = (
             self.model_path if self.model_path.is_dir() else self.model_path.parent
         )
@@ -462,6 +483,12 @@ class Qwen4Runner(AutoregressiveRunner):
             else:
                 features = table.gather(token_ids, history=self._recent_tokens)
                 wp.copy(output, cast_weight(features, output.dtype))
+
+    def _run_multimodal_chunk(self, plan, token_ids):
+        self._stage_ngram(plan, token_ids)
+        logits = self._run(plan)
+        self._remember(token_ids)
+        return logits
 
     def _remember(self, token_ids):
         if self._ngram_context:

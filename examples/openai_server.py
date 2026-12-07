@@ -24,6 +24,8 @@ from pathlib import Path
 from warp_nn.runtime import (
     ChatCompletions,
     OpenAIHTTPServer,
+    Qwen4Runner,
+    QwenMultimodalProcessor,
     create_text_runner,
     create_tokenizer,
 )
@@ -266,6 +268,11 @@ def main(argv=None, *, qwen_dflash=False):
         max_batch_size=args.max_batch_size,
         batch_wait_ms=args.batch_wait_ms,
         use_dflash=args.dflash_path is not None,
+        multimodal_processor=(
+            QwenMultimodalProcessor(tokenizer)
+            if isinstance(runner, Qwen4Runner)
+            else None
+        ),
     )
     server = OpenAIHTTPServer(
         (args.host, args.port),

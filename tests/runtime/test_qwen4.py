@@ -9,7 +9,12 @@ import pytest
 import warp as wp
 
 from tests.utilities import write_safetensors
-from warp_nn.runtime import Qwen4Runner, create_text_runner, create_tokenizer
+from warp_nn.runtime import (
+    Qwen4Runner,
+    create_multimodal_processor,
+    create_text_runner,
+    create_tokenizer,
+)
 from warp_nn.runtime.chat import ChatEncodingCache
 from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
@@ -42,8 +47,12 @@ def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
                 "</think>",
                 "<tool_call>",
                 "</tool_call>",
+                "<|vision_start|>",
+                "<|vision_end|>",
+                "<|image_pad|>",
+                "<|video_pad|>",
             ),
-            range(260, 267),
+            range(260, 271),
         )
     )
     (tmp_path / "config.json").write_text('{"model_type":"qwen4_moe"}')
@@ -68,6 +77,24 @@ def test_qwen4_chat_encodes_data_and_parses_control_ids(tmp_path):
     assert prompt.count(controls["<|im_end|>"]) == 2
     assert controls["<tool_call>"] not in prompt
     assert prompt[-1] == controls["<think>"]
+
+    vision = create_multimodal_processor(tmp_path).encode_chat(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "<|image_pad|><|vision_start|>"},
+                    {"type": "image", "image": np.zeros((256, 256, 3), dtype=np.uint8)},
+                ],
+            }
+        ]
+    )
+    assert vision.token_ids.count(controls["<|vision_start|>"]) == 1
+    assert (
+        vision.token_ids.count(controls["<|image_pad|>"])
+        == vision.media[0].feature_count
+    )
+    assert vision.token_ids[vision.feature_starts[0]] == controls["<|image_pad|>"]
 
     tools = [
         {"name": "write", "parameters": {"properties": {"body": {"type": "string"}}}}

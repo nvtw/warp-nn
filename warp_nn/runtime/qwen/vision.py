@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen3.8 vision encoder and multimodal prompt preparation."""
+"""Qwen vision encoder and multimodal prompt preparation."""
 
 import json
 import math
@@ -14,6 +14,7 @@ import numpy as np
 import warp as wp
 
 from ..formats.gguf import GGUFArchive
+from ..kernels import _cast_kernel_for_dtypes, _set_sequence_end
 from ..operators import Operation, execute_operations, plan_linear
 from ..weights import MappedWeightArchive
 from ..formats.safetensors import SafeTensorArchive
@@ -788,7 +789,18 @@ class QwenVisionEncoder:
         missing = set(selected) - set(archive.names)
         if missing:
             raise ValueError(f"Qwen vision checkpoint is missing {sorted(missing)[:5]}")
-        loaded = archive.load(self.device, selected)
+        if archive_kind == "safetensors":
+            patch_name = mapping["patch_embed.weight"]
+            patch_shape = raw_archive.metadata(patch_name).shape
+            loaded = archive.load(
+                self.device, [name for name in selected if name != "patch_embed.weight"]
+            )
+            patch = raw_archive.load(self.device, [patch_name], flatten=True)[
+                patch_name
+            ]
+            loaded["patch_embed.weight"] = patch.reshape((patch_shape[0], -1))
+        else:
+            loaded = archive.load(self.device, selected)
         kernels = _vision_kernels(self.dtype, self.heads, self.head_size, self.dtype)
         cast_2d, cast_1d, pack_patch = kernels[:3]
         weights = {}
@@ -874,6 +886,13 @@ class QwenMultimodalPrompt:
     rope_delta: int
 
 
+@dataclass(frozen=True)
+class QwenVisionContent:
+    """User text and processor-generated vision control segments."""
+
+    parts: tuple[str | tuple[int, ...], ...]
+
+
 class QwenMultimodalProcessor:
     """Transform OpenAI-style multimodal messages without Pillow or Transformers."""
 
@@ -891,6 +910,7 @@ class QwenMultimodalProcessor:
     ) -> QwenMultimodalPrompt:
         media = []
         transformed = []
+        separate_controls = getattr(self.tokenizer, "separate_vision_controls", False)
         for message in messages:
             content = message.get("content")
             if not isinstance(content, Sequence) or isinstance(content, str):
@@ -903,7 +923,8 @@ class QwenMultimodalProcessor:
                 kind = item.get("type")
                 if kind == "text":
                     pieces.append(str(item.get("text", "")))
-                elif kind in ("image", "image_url"):
+                    continue
+                if kind in ("image", "image_url"):
                     source = item.get("image", item.get("image_url"))
                     if isinstance(source, Mapping):
                         source = source.get("url")
@@ -912,31 +933,38 @@ class QwenMultimodalProcessor:
 
                         source = load_rgb_image(source)
                     vision = preprocess_qwen_media(source)
-                    media.append(vision)
-                    pieces.append(
-                        "<|vision_start|>"
-                        + "<|image_pad|>" * vision.feature_count
-                        + "<|vision_end|>"
-                    )
+                    pad = "<|image_pad|>"
                 elif kind == "video":
                     vision = preprocess_qwen_media(
                         item.get("frames"),
                         minimum_pixels=4096,
                         maximum_pixels=25_165_824,
                     )
-                    media.append(vision)
-                    pieces.append(
-                        "<|vision_start|>"
-                        + "<|video_pad|>" * vision.feature_count
-                        + "<|vision_end|>"
-                    )
+                    pad = "<|video_pad|>"
                 else:
                     raise ValueError(f"unsupported multimodal content type '{kind}'")
+                media.append(vision)
+                marker = (
+                    "<|vision_start|>" + pad * vision.feature_count + "<|vision_end|>"
+                )
+                pieces.append(
+                    tuple(self.tokenizer.encode(marker))
+                    if separate_controls
+                    else marker
+                )
             copied = dict(message)
-            copied["content"] = "".join(pieces)
+            copied["content"] = (
+                QwenVisionContent(tuple(pieces))
+                if separate_controls and any(isinstance(part, tuple) for part in pieces)
+                else "".join(pieces)
+            )
             transformed.append(copied)
         token_ids = tuple(
-            self.tokenizer.encode(self.tokenizer.format_chat(transformed, **kwargs))
+            self.tokenizer.encode_chat(transformed, **kwargs)
+            if separate_controls
+            else self.tokenizer.encode(
+                self.tokenizer.format_chat(transformed, **kwargs)
+            )
         )
         starts = []
         cursor = 0
@@ -979,3 +1007,113 @@ class QwenMultimodalProcessor:
         return QwenMultimodalPrompt(
             token_ids, tuple(media), tuple(starts), positions, logical - len(token_ids)
         )
+
+
+class QwenVisionRunner:
+    """Stage encoded Qwen vision features in the text decoder's token stream."""
+
+    def _multimodal_plan_for_rows(self, rows: int):
+        plans = getattr(self, "_multimodal_plans", None)
+        if plans is None:
+            plans = self._multimodal_plans = {}
+        plan = plans.get(rows)
+        if plan is None:
+            self._require_lazy_plan_headroom(rows)
+            plan = plans[rows] = type(self._chunk_plan)(
+                self, rows, external_embeddings=True
+            )
+            plan._capture_ready = False
+            self._record_plan_storage(plan)
+        return plan
+
+    def _vision_encoder(self):
+        encoder = getattr(self, "_vision_encoder_instance", None)
+        if encoder is None:
+            encoder = self._vision_encoder_instance = QwenVisionEncoder(
+                self.model_path,
+                device=self.device,
+                cublas=self.cublas,
+                vision_path=self.vision_path,
+            )
+        return encoder
+
+    def prefill_multimodal(self, prompt) -> wp.array:
+        """Reset and prefill a :class:`QwenMultimodalPrompt` entirely on device."""
+        if not isinstance(prompt, QwenMultimodalPrompt):
+            raise TypeError("prefill_multimodal expects QwenMultimodalPrompt")
+        if not prompt.media:
+            return self.prefill(prompt.token_ids)
+        if len(prompt.token_ids) >= self.cache_capacity:
+            raise ValueError(
+                "Qwen multimodal prompt must leave room for one decoded token"
+            )
+        self.reset()
+        encoded = []
+        for media in prompt.media:
+            output = self._vision_encoder().encode(media)
+            if output.shape[1] != self.hidden_size:
+                raise ValueError(
+                    "vision encoder output does not match text hidden size"
+                )
+            if output.dtype != self.dtype:
+                converted = wp.empty(output.shape, dtype=self.dtype, device=self.device)
+                wp.launch(
+                    _cast_kernel_for_dtypes(output.dtype, self.dtype),
+                    dim=output.size,
+                    inputs=[output.flatten(), converted.flatten()],
+                    device=self.device,
+                )
+                output = converted
+            encoded.append(output)
+
+        logits = None
+        start = 0
+        while start < len(prompt.token_ids):
+            remaining = len(prompt.token_ids) - start
+            rows = min(self.prefill_chunk_size, 1 << (remaining.bit_length() - 1))
+            plan = self._multimodal_plan_for_rows(rows)
+            end = start + rows
+            plan.input_ids.assign(
+                np.asarray(prompt.token_ids[start:end], dtype=np.int64)[None, :]
+            )
+            plan.position_ids.assign(np.arange(start, end, dtype=np.int64)[None, :])
+            plan.rope_position_ids.assign(prompt.rope_positions[:, start:end])
+            source_indices = np.full(rows, -1, dtype=np.int32)
+            for media_index, (feature_start, media) in enumerate(
+                zip(prompt.feature_starts, prompt.media, strict=True)
+            ):
+                feature_end = feature_start + media.feature_count
+                overlap_start, overlap_end = (
+                    max(start, feature_start),
+                    min(end, feature_end),
+                )
+                if overlap_start >= overlap_end:
+                    continue
+                count = overlap_end - overlap_start
+                destination_row = overlap_start - start
+                source_row = overlap_start - feature_start
+                wp.copy(
+                    plan.visual_embeddings.flatten(),
+                    encoded[media_index].flatten(),
+                    dest_offset=destination_row * self.hidden_size,
+                    src_offset=source_row * self.hidden_size,
+                    count=count * self.hidden_size,
+                )
+                source_indices[destination_row : destination_row + count] = np.arange(
+                    destination_row, destination_row + count, dtype=np.int32
+                )
+            plan.visual_indices.assign(source_indices)
+            wp.launch(
+                _set_sequence_end,
+                dim=1,
+                inputs=[self.sequence_end, end - 1],
+                device=self.device,
+            )
+            logits = self._run_multimodal_chunk(plan, prompt.token_ids[start:end])
+            self.sequence_length = end
+            start = end
+        self.rope_delta = int(prompt.rope_delta)
+        return logits
+
+    def _run_multimodal_chunk(self, plan, _token_ids):
+        return self._run(plan)

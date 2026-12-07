@@ -14,6 +14,7 @@ from warp_nn.runtime.tokenizers import (
     _parse_qwen_tool_body,
     tool_string_parameters,
 )
+from warp_nn.runtime.qwen.vision import QwenVisionContent
 
 _TOOL_HEADER = (
     "# Tools\n\n"
@@ -77,6 +78,7 @@ class Qwen4Tokenizer(ByteLevelTokenizer):
     """Encode text and control segments separately using Qwen4's native vocabulary."""
 
     supports_reasoning_effort = default_enable_thinking = True
+    separate_vision_controls = True
 
     def __init__(self, directory, *, vocab_size=None):
         directory = Path(directory)
@@ -228,7 +230,12 @@ class Qwen4Tokenizer(ByteLevelTokenizer):
             role = "system" if message["role"] == "developer" else message["role"]
             if role not in ("system", "user", "assistant", "tool"):
                 raise ValueError(f"Unsupported Qwen4 chat role {role!r}")
-            content = _text(message.get("content"))
+            content = message.get("content")
+            vision_content = isinstance(content, QwenVisionContent)
+            if vision_content and role != "user":
+                raise ValueError("Qwen4 vision input requires a user message")
+            if not vision_content:
+                content = _text(content)
             ids.extend(self.encode(f"<|im_start|>{role}\n"))
             if role == "assistant":
                 reasoning = _text(
@@ -242,7 +249,15 @@ class Qwen4Tokenizer(ByteLevelTokenizer):
                 ids.extend(self.encode(reasoning, allow_special=False))
                 ids.extend(self.encode("</think>"))
                 content = content.strip()
-            ids.extend(self.encode(content, allow_special=False))
+            if vision_content:
+                for part in content.parts:
+                    ids.extend(
+                        self.encode(part, allow_special=False)
+                        if isinstance(part, str)
+                        else part
+                    )
+            else:
+                ids.extend(self.encode(content, allow_special=False))
             if role == "assistant":
                 for call in message.get("tool_calls") or ():
                     function = call.get("function", call)
