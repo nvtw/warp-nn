@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -650,6 +651,39 @@ def dflash_target_layers(path: Path, layer_count: int) -> tuple[int, ...]:
     ):
         raise ValueError("DFlash target layers are incompatible with Qwen")
     return layers
+
+
+class _PromptLookup:
+    """Find continuations of a recent four-token suffix in the committed prefix."""
+
+    _match_length = 4
+
+    def __init__(self, proposals: int, capacity: int):
+        self.proposals = proposals
+        self.capacity = capacity
+        self.continuations = OrderedDict()
+        self.tail = ()
+
+    def reset(self):
+        self.continuations.clear()
+        self.tail = ()
+
+    def append(self, tokens):
+        sequence = (*self.tail, *tokens)
+        width = self._match_length + self.proposals
+        end = len(sequence) - width + 1
+        for start in range(max(0, end - self.capacity), end):
+            split = start + self._match_length
+            key = sequence[start:split]
+            self.continuations[key] = list(sequence[split : start + width])
+            self.continuations.move_to_end(key)
+            if len(self.continuations) > self.capacity:
+                self.continuations.popitem(last=False)
+        self.tail = sequence[-(width - 1) :]
+
+    def propose(self, anchor):
+        preceding = self._match_length - 1
+        return self.continuations.get((*self.tail[-preceding:], anchor))
 
 
 class DFlash2Draft:

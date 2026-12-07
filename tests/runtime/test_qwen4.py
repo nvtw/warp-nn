@@ -23,6 +23,7 @@ from warp_nn.runtime.formats.safetensors import SafeTensorArchive
 from warp_nn.runtime.kernels import _get_gated_rms_norm_kernel
 from warp_nn.runtime.operators import _allocate_partitioned_gqa, _launch_partitioned_gqa
 from warp_nn.runtime.qwen.dflash import (
+    _PromptLookup,
     _append_draft_context,
     _gather_draft_context,
     _mask_draft_context,
@@ -58,6 +59,23 @@ def test_prompt_prefill_cancellation_stops_at_the_next_chunk():
         runner.prefill([1, 2, 3, 4])
     assert chunks == [[1, 2]]
     runner._check_prefill_cancelled()
+
+
+def test_dflash_prompt_lookup_across_chunks_and_reset():
+    lookup = _PromptLookup(proposals=3, capacity=4)
+    lookup.append([1, 2, 3, 4, 5])
+    lookup.append([6, 7, 1, 2, 3])
+    assert lookup.propose(4) == [5, 6, 7]
+    assert lookup.propose(8) is None
+
+    lookup.append([20, 21, 22, 23, 24, 25, 26, 27, 1, 2, 3])
+    assert lookup.propose(4) is None
+    lookup.append([24, 25, 26])
+    assert lookup.propose(27) == [1, 2, 3]
+
+    lookup.reset()
+    lookup.append([24, 25, 26])
+    assert lookup.propose(27) is None
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
@@ -528,6 +546,7 @@ def test_qwen4_native_runner_matches_chunked_prefill_append_and_decode(
 
     class Draft:
         block_size = 4
+        cache_capacity = 16
 
         def __init__(self, target, _path, *, verification_rows):
             self.width = target.hidden_size

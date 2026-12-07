@@ -452,6 +452,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         self.use_mtp = bool(use_mtp)
         self.dflash_target_layers = ()
         self.dflash = None
+        self._draft_lookup = None
         if dflash_path is not None:
             if self.use_mtp:
                 raise ValueError("Qwen MTP and DFlash cannot be enabled together")
@@ -600,12 +601,15 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         self._chunk_plan = _Qwen4Plan(self, self.prefill_chunk_size)
         self._verification_plans = {}
         if dflash_path is not None:
-            from .dflash import DFlash2Draft
+            from .dflash import DFlash2Draft, _PromptLookup
 
             if self.dtype != wp.bfloat16:
                 raise ValueError("Qwen4 DFlash requires a BF16 activation checkpoint")
             # Short verification keeps the target cost below a full draft block.
             self.dflash = DFlash2Draft(self, dflash_path, verification_rows=4)
+            self._draft_lookup = _PromptLookup(
+                self.dflash.verification_rows - 1, self.dflash.cache_capacity
+            )
         if self.use_mtp:
             self._mtp_index = len(layer_types)
             self._mtp_decode_plan = _Qwen4Plan(self, 1, mtp=True)
@@ -632,6 +636,7 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
         self._mtp_active = self.use_mtp
         if self.dflash is not None:
             self.dflash.reset()
+            self._draft_lookup.reset()
         if self.use_mtp:
             self._mtp_carry.zero_()
 
@@ -674,6 +679,8 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
             self._recent_tokens = (*self._recent_tokens, *token_ids)[
                 -self._ngram_context :
             ]
+        if self._draft_lookup is not None:
+            self._draft_lookup.append(token_ids)
 
     def _verify_rows(self, plan, token_ids):
         self._stage_ngram(plan, token_ids)
@@ -721,7 +728,9 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
                 "Qwen4 DFlash verification exceeds the cache or vocabulary"
             )
         plan = self._verification_plan(rows)
-        drafts = self.dflash.propose(int(token_id))
+        drafts = self._draft_lookup.propose(int(token_id))
+        if drafts is None:
+            drafts = self.dflash.propose(int(token_id))
         inputs = [int(token_id), *drafts]
         logits = self._verify_rows(plan, inputs)
         accepted, correction = self._verify_drafts(logits, drafts, sample)
