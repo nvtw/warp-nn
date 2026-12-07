@@ -301,6 +301,11 @@ class _Qwen4Plan(QwenDecoderPlan):
         )
 
     def execute(self):
+        if self.all_logits:
+            for index, snapshot in self.conv_snapshots.items():
+                wp.copy(snapshot, self.runner.conv_states[index])
+            for index, snapshot in self.tail_snapshots.items():
+                wp.copy(snapshot, self.runner.sparse_caches[index][1])
         wp.launch(
             _gather_rows_kernel,
             self.embedding.shape,
@@ -373,12 +378,6 @@ class _Qwen4Plan(QwenDecoderPlan):
         if self.output_head is not None:
             self.final_mix.mix()
             return self.output_head.execute().reshape((-1, 1, self.runner.vocab_size))
-
-    def snapshot_prefix(self):
-        for index, snapshot in self.conv_snapshots.items():
-            wp.copy(snapshot, self.runner.conv_states[index])
-        for index, snapshot in self.tail_snapshots.items():
-            wp.copy(snapshot, self.runner.sparse_caches[index][1])
 
     def restore_prefix(self, rows):
         for index, snapshot in self.conv_snapshots.items():
@@ -676,7 +675,6 @@ class Qwen4Runner(QwenVisionRunner, AutoregressiveRunner):
             ]
 
     def _verify_rows(self, plan, token_ids):
-        plan.snapshot_prefix()
         self._stage_ngram(plan, token_ids)
         return self._stage_rows(plan, token_ids)
 
