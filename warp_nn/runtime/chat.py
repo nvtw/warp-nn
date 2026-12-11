@@ -135,7 +135,7 @@ class ChatSessionStore:
         )
 
 
-def repair_interrupted_tool_calls(messages):
+def repair_interrupted_tool_calls(messages, *, reason=None):
     """Keep completed tool results and close any pending calls without replaying them."""
     pending = {}
     index = 0
@@ -149,7 +149,8 @@ def repair_interrupted_tool_calls(messages):
                     {
                         "role": "tool",
                         "tool_call_id": call_id,
-                        "content": "Interrupted before a result was recorded. Check workspace state before retrying.",
+                        "content": reason
+                        or "Interrupted before a result was recorded. Check workspace state before retrying.",
                     }
                     for call_id in pending
                 ]

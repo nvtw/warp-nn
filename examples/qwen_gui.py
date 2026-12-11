@@ -22,14 +22,15 @@ class DesktopTools:
 
     names = {"list_files", "read_file", "open_image", "request_directory"}
 
-    def __init__(self, tools, *, workspace=None, system=None):
+    def __init__(self, tools, *, workspace=None, system=None, direct_id=None):
         self.tools = tools
         self.workspace = workspace
         self.system = system
+        self.direct_id = direct_id
         self.schemas = [
             entry
             for entry in tools.schemas
-            if workspace or entry["function"]["name"] in self.names
+            if workspace or direct_id or entry["function"]["name"] in self.names
         ]
         self.enabled = {entry["function"]["name"] for entry in self.schemas}
         self.lock = threading.Lock()
@@ -40,7 +41,11 @@ class DesktopTools:
         return {
             "tools": self.schemas,
             "system": self.system,
-            "workspace": self.workspace.directory.name if self.workspace else None,
+            "workspace": self.workspace.directory.name
+            if self.workspace
+            else self.direct_id,
+            "direct": self.direct_id is not None,
+            "review": self.workspace is not None,
         }
 
     def close(self):
@@ -169,7 +174,25 @@ def main(argv=None):
     coding.add_argument(
         "--resume-workspace", type=Path, help="Reopen a retained coding workspace"
     )
+    parser.add_argument(
+        "--unsafe-shell",
+        action="store_true",
+        help="Work in place with account permissions, after explicit confirmation",
+    )
+    parser.add_argument(
+        "--confirm-direct-access",
+        action="store_true",
+        help="Acknowledge direct account access for unattended use",
+    )
     args = parser.parse_args(argv)
+    if args.confirm_direct_access and not args.unsafe_shell:
+        parser.error("--confirm-direct-access requires --unsafe-shell")
+    if args.unsafe_shell and (
+        args.url or args.resume_workspace or not args.trusted_folder
+    ):
+        parser.error(
+            "--unsafe-shell requires --trusted-folder and a new local coding session"
+        )
     if args.url:
         if args.trusted_folder or args.resume_workspace:
             parser.error("coding options require the local inference server")
@@ -187,14 +210,34 @@ def main(argv=None):
     from warp_nn.runtime.services.coding_tools import (
         CodingTools,
         desktop_directory_prompt,
+        direct_workspace,
     )
 
     key = secrets.token_urlsafe(32)
     with ExitStack() as cleanup:
         coding_workspace = None
+        direct_id = None
         system = None
         prompt = desktop_directory_prompt() if os.open in os.supports_dir_fd else None
-        if args.trusted_folder or args.resume_workspace:
+        if args.unsafe_shell:
+            from warp_nn.runtime.services.agent_context import coding_system_prompt
+
+            try:
+                workspace, direct_state = cleanup.enter_context(
+                    direct_workspace(
+                        args.trusted_folder, acknowledged=args.confirm_direct_access
+                    )
+                )
+                direct_id = f"direct-{direct_state.name}"
+                state = direct_state / "logs"
+                system = coding_system_prompt(
+                    direct_root=workspace,
+                    open_images=True,
+                    directory_prompt=prompt is not None,
+                )
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+        elif args.trusted_folder or args.resume_workspace:
             from warp_nn.runtime.services.agent_context import coding_system_prompt
             from warp_nn.runtime.services.sandbox import is_sandbox_available
 
@@ -237,15 +280,20 @@ def main(argv=None):
             DesktopTools(
                 CodingTools(
                     workspace,
-                    shell="sandbox" if coding_workspace else "none",
+                    shell="unsafe"
+                    if direct_id
+                    else "sandbox"
+                    if coding_workspace
+                    else "none",
                     state_dir=state,
                     open_images=True,
                     directory_prompt=prompt,
                 ),
                 workspace=coding_workspace,
                 system=system,
+                direct_id=direct_id,
             )
-            if coding_workspace or prompt
+            if coding_workspace or direct_id or prompt
             else None
         )
         if backend:
@@ -254,7 +302,7 @@ def main(argv=None):
         def show(server):
             if backend is not None:
                 server.desktop_tools = backend
-            suffix = "&coding=1" if coding_workspace else ""
+            suffix = "&coding=1" if coding_workspace or direct_id else ""
             window = open_chat(
                 f"http://127.0.0.1:{server.server_port}/#key={key}{suffix}",
                 own_window=True,

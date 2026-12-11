@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import atexit
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -14,6 +15,7 @@ import os
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -24,13 +26,59 @@ from warp_nn.runtime.services import workspace_files
 from warp_nn.runtime.services.sandbox import (
     SandboxLimits,
     is_sandbox_available,
+    run_direct,
     run_sandboxed,
     _PYTHON_EXECUTABLE,
 )
+from warp_nn.utils.paths import application_state_dir
 
 _WORKER_SOURCE = Path(workspace_files.__file__).read_text(encoding="utf-8")
 _RG_PATH = shutil.which("rg")
 _RG_PATH = str(Path(_RG_PATH).resolve()) if _RG_PATH else None
+
+
+@contextmanager
+def direct_workspace(root, *, acknowledged=False):
+    """Require explicit trust before opening an in-place, account-access session."""
+    if root is None:
+        raise ValueError("--unsafe-shell requires an explicit --trusted-folder")
+    if not sys.platform.startswith("linux") or not Path("/bin/bash").is_file():
+        raise ValueError("direct coding requires Linux or WSL with Bash")
+    import fcntl
+
+    root = Path(root).expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("trusted folder must be a directory")
+    notice = (
+        f"Direct access to {str(root)!r}. Edits affect the original files. "
+        "Commands run with your account's permissions and can access other files, "
+        "inherited credentials, and the network."
+    )
+    print(notice, flush=True)
+    if not acknowledged:
+        if not sys.stdin.isatty():
+            raise ValueError(
+                "confirm direct access interactively or pass --confirm-direct-access"
+            )
+        try:
+            accepted = input("Type 'allow' to continue: ") == "allow"
+        except (EOFError, KeyboardInterrupt):
+            accepted = False
+        if not accepted:
+            raise ValueError("direct access was declined")
+    key = hashlib.sha256(os.fsencode(root)).hexdigest()
+    state = (application_state_dir() / "direct" / key).resolve()
+    if state.is_relative_to(root):
+        raise ValueError("application state must be outside the selected folder")
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state / "session.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(
+                "a direct coding session is already using this folder"
+            ) from error
+        yield root, state
 
 
 def _schema(name, description, properties, required=()):
@@ -192,6 +240,13 @@ COMMAND_TOOL_SCHEMA = _schema(
     ("command",),
 )
 
+DIRECT_COMMAND_TOOL_SCHEMA = _schema(
+    "run_command",
+    "Run a shell command in the original project with the launching account's permissions.",
+    COMMAND_TOOL_SCHEMA["function"]["parameters"]["properties"],
+    ("command",),
+)
+
 
 PROGRESS_TOOL_SCHEMA = _schema(
     "save_progress",
@@ -264,16 +319,15 @@ class CodingTools:
         self.shell_available = shell == "unsafe" or (
             shell == "sandbox" and is_sandbox_available()
         )
+        command_schema = (
+            DIRECT_COMMAND_TOOL_SCHEMA if shell == "unsafe" else COMMAND_TOOL_SCHEMA
+        )
         self.schemas = (
             FILE_TOOL_SCHEMAS
             + ((OPEN_IMAGE_SCHEMA,) if open_images else ())
             + ((REQUEST_DIRECTORY_SCHEMA,) if directory_prompt is not None else ())
             + (PROGRESS_TOOL_SCHEMA,)
-            + (
-                (COMMAND_TOOL_SCHEMA,) + JOB_TOOL_SCHEMAS
-                if self.shell_available
-                else ()
-            )
+            + ((command_schema,) + JOB_TOOL_SCHEMAS if self.shell_available else ())
         )
         self.state_dir = (
             Path(state_dir)
@@ -481,8 +535,12 @@ class CodingTools:
 
         def run():
             try:
-                if self.shell == "sandbox":
-                    result = run_sandboxed(
+                if self.shell == "sandbox" or sys.platform.startswith("linux"):
+                    execute = run_sandboxed if self.shell == "sandbox" else run_direct
+                    options = (
+                        {"read_only": self.read_only} if self.shell == "sandbox" else {}
+                    )
+                    result = execute(
                         command,
                         self.root,
                         timeout,
@@ -490,10 +548,9 @@ class CodingTools:
                         or bool(_cancelled and _cancelled()),
                         log_path=log,
                         limits=self.limits,
-                        read_only=self.read_only,
+                        **options,
                     )
                 else:
-                    # Explicit legacy opt-out; never used by the coding example.
                     result = subprocess.run(
                         command,
                         cwd=self.root,

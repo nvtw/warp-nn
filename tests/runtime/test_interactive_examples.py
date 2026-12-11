@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from examples.ace_step_chat import _parser as ace_parser
+from collections import deque
 from examples.interactive import TerminalProgress, output_path, parse_toggle
+from examples.qwen_chat import _EscapeMonitor
 from examples.qwen_image_chat import _parser as image_parser
 
 
@@ -27,3 +29,13 @@ def test_generation_examples_share_interactive_defaults(tmp_path, capsys):
     progress(0, 2)
     progress(2, 2)
     assert capsys.readouterr().out.endswith("2/2\n")
+
+
+def test_terminal_busy_input_distinguishes_steering_and_followups():
+    steering, followups = deque(), deque()
+    monitor = _EscapeMonitor(steering, followups)
+    for key in "Use pytestx\x7f\nDocument it\x1b\r/queue Add tests\n\x1b[A":
+        monitor._key(key)
+    assert list(steering) == ["Use pytest"]
+    assert list(followups) == ["Document it", "Add tests"]
+    assert not monitor.cancelled.is_set()

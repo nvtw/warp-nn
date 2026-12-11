@@ -14,6 +14,7 @@ def coding_system_prompt(
     system=None,
     *,
     workspace=None,
+    direct_root=None,
     open_images=False,
     directory_prompt=False,
     read_only=(),
@@ -25,18 +26,26 @@ def coding_system_prompt(
         else (
             "You are a local coding agent. Use tools when a request requires inspecting or changing "
             "the workspace. For coding tasks, write the files, run checks, and fix errors before finishing. "
-            "Use workspace-relative paths. The shell has no network or graphical display. "
+            "Use workspace-relative paths. "
             "Use search and bounded reads to explore. Long commands return job IDs; poll them before "
             "declaring success. Record progress during long tasks. Finish with changes and validation."
         )
     ]
+    if direct_root:
+        parts.append(
+            "You are working in the original project. Shell commands have account-level access. "
+            "Keep changes inside the selected project unless the user explicitly requests otherwise."
+        )
     if workspace:
         parts.append(
             "Work is in a disposable copy. Git metadata, common credential files and dependency "
-            "directories are excluded. Do not recreate credentials or hooks."
+            "directories are excluded. The shell has no network or graphical display. "
+            "Do not recreate credentials or hooks."
         )
+    instruction_root = workspace.baseline if workspace else direct_root
+    if instruction_root:
         try:
-            data = WorkspaceFiles(workspace.baseline).read_bytes("AGENTS.md")
+            data = WorkspaceFiles(instruction_root).read_bytes("AGENTS.md")
         except FileNotFoundError:
             pass
         else:

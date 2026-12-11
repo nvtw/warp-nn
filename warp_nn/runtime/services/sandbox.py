@@ -154,6 +154,42 @@ def run_sandboxed(
     if _workspace_size(root) > limits.workspace_bytes:
         raise ValueError("workspace size limit exceeded")
     read_only = tuple(str(Path(path).resolve(strict=True)) for path in read_only)
+    argv = [
+        _PYTHON_EXECUTABLE,
+        "-I",
+        "-S",
+        "-c",
+        _HELPER_SOURCE,
+        "--isolate",
+        str(root),
+        str(timeout),
+        json.dumps(command),
+        json.dumps(asdict(limits)),
+        json.dumps(read_only),
+    ]
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(root),
+        "TMPDIR": str(root),
+        "LANG": "C.UTF-8",
+        "PYTHONNOUSERSITE": "1",
+    }
+    return _run_command(
+        argv, command, root, timeout, cancelled, input_text, log_path, limits, env
+    )
+
+
+def run_direct(command, root, timeout, cancelled=None, *, log_path, limits):
+    """Run a Linux command with the launching account's environment and permissions."""
+    argv = ["/bin/bash", "--noprofile", "--norc", "-o", "pipefail", "-c", command]
+    return _run_command(
+        argv, command, root, timeout, cancelled, None, log_path, limits, None
+    )
+
+
+def _run_command(
+    argv, command, root, timeout, cancelled, input_text, log_path, limits, env
+):
     source = tempfile.TemporaryFile()
     log = None
     try:
@@ -161,29 +197,10 @@ def run_sandboxed(
             source.write(input_text.encode())
             source.seek(0)
         log = open(log_path, "xb", buffering=0) if log_path is not None else None
-        # Do not inherit credentials, site customization, or display FDs.
         process = subprocess.Popen(
-            [
-                _PYTHON_EXECUTABLE,
-                "-I",
-                "-S",
-                "-c",
-                _HELPER_SOURCE,
-                "--isolate",
-                str(root),
-                str(timeout),
-                json.dumps(command),
-                json.dumps(asdict(limits)),
-                json.dumps(read_only),
-            ],
+            argv,
             cwd=root,
-            env={
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-                "HOME": str(root),
-                "TMPDIR": str(root),
-                "LANG": "C.UTF-8",
-                "PYTHONNOUSERSITE": "1",
-            },
+            env=env,
             stdin=source,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -206,13 +223,13 @@ def run_sandboxed(
             selector.register(process.stdout, selectors.EVENT_READ)
             while True:
                 now = time.monotonic()
-                if now >= next_resources:
+                if env is not None and now >= next_resources:
                     memory, tasks = _group_usage(process.pid)
                     next_resources = now + 0.25
                     if memory > limits.memory_bytes or tasks > limits.processes:
                         reason = "job memory/process limit exceeded"
                         break
-                if now >= next_disk:
+                if env is not None and now >= next_disk:
                     next_disk = now + 1.0
                     if _workspace_size(root) > limits.workspace_bytes:
                         reason = "workspace size limit exceeded"
@@ -253,7 +270,7 @@ def run_sandboxed(
             log.close()
     text = output.decode("utf-8", errors="replace")
     if reason:
-        text += f"\n[Sandbox: {reason}]\n"
+        text += f"\n[{'Sandbox' if env is not None else 'Shell'}: {reason}]\n"
     if truncated:
         text += "\n[Display truncated; command continued. Use read_command_log for retained output.]\n"
     if logged > limits.log_bytes and log_path is not None:

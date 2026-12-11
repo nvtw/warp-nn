@@ -50,6 +50,19 @@ workspace and model, and `/diff` writes a review. Tab completes slash commands
 where Python provides readline. The agent loads the repository's original
 `AGENTS.md` at startup if present.
 
+While the agent works, type a direction and press Enter. The terminal echoes
+the line when it queues it. On desktop, the composer stays available. Steering
+waits for the current model response or tool call to reach a boundary, skips
+unstarted tool calls, and starts the next response with your direction.
+Alt+Enter queues a follow-up that waits for the turn to finish. In the terminal,
+`/queue TEXT` also queues a follow-up. Escape cancels the active turn and clears
+queued messages. A background job that already returned its job ID can be
+inspected or cancelled through the job tools.
+
+`/session` shows the most recent prompt's context usage. Use `/compact` to archive
+and shorten a text-only conversation, or `/file PATH [QUESTION]` to include a
+bounded excerpt through the workspace file tools.
+
 Command logs and completed job status survive restart. The harness records
 interrupted tool calls without replaying them. One session cannot be opened by two
 agents simultaneously. Regenerate the review files after an interrupted run:
@@ -126,11 +139,30 @@ then have the model compile it and run its self-tests.
 
 ## Containment and resource budgets
 
+### Choose direct account access
+
+By default both clients work in a sandboxed copy. To edit the original project,
+launch the terminal or desktop coding client with an explicit folder and
+`--unsafe-shell`:
+
+```bash
+python examples/coding_agent.py /path/to/model --cwd /path/to/repo --unsafe-shell
+python examples/qwen_gui.py /path/to/model --trusted-folder /path/to/repo --unsafe-shell
+```
+
+The launcher displays the resolved folder and asks you to type `allow` before it
+loads the model. For unattended use, pass `--confirm-direct-access` as an explicit
+acknowledgment. This mode edits the original files and runs shell commands with
+your account's environment and permissions. A command can reach files outside
+the selected folder, use inherited credentials, and use the network. Choose it
+only for projects and tasks you trust. Linux or WSL with Bash is required.
+
+### Sandboxed copy
+
 Sandboxed file tools, search subprocesses and shell commands use the same isolated
 worker boundary. It requires Linux x86-64/AArch64, Landlock ABI 6+, libseccomp and
 Bash. Missing support or setup failure never falls back to uncontained execution.
-The dedicated example rejects `--unsafe-shell`. The ordinary chat's `--tools`
-mode also copies the workspace unless its explicit unsafe opt-out is selected.
+The ordinary chat's `--tools` mode also copies the workspace by default.
 Direct library callers must supply a dedicated directory; `shell="none"` is an
 explicit file-only mode, not a kernel sandbox.
 

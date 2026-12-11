@@ -68,8 +68,10 @@ textarea::placeholder { color: var(--muted); }
 #send, #stop { margin-left: auto; border: 0; border-radius: 10px; padding: 6px 10px; min-width: 36px; height: 36px; display: grid; place-items: center; background: var(--accent); color: var(--background); font-weight: 640; }
 #send[hidden], #stop[hidden] { display: none; }
 #review[hidden] { display: none; }
+#direct-mode { color: #ffd28b; font-size: 13px; }
 .tool-result { padding: 7px 11px; border: 1px solid var(--line); border-radius: 8px; }
 #status { width: min(100%, 730px); min-height: 18px; margin: 6px auto 0; color: var(--muted); font-size: 12px; }
+#queued-input { width: min(100%, 730px); margin: 6px auto 0; color: var(--muted); font-size: 12px; }
 #attachments { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 10px; }
 #attachments button { font-size: 12px; border: 1px solid var(--line); background: var(--background); border-radius: 8px; padding: 4px 7px; }
 @media (max-width: 640px) {
@@ -88,7 +90,7 @@ textarea::placeholder { color: var(--muted); }
   <nav id="history" aria-label="Conversations"></nav>
 </aside>
 <section class="workspace" aria-label="Chat">
-  <header><span id="model">Connecting…</span><button type="button" class="control" id="review" hidden>Review changes</button><input id="key" type="password" placeholder="API key" aria-label="API key" autocomplete="off"></header>
+  <header><span id="model">Connecting…</span><strong id="direct-mode" hidden>Direct account access</strong><button type="button" class="control" id="review" hidden>Review changes</button><input id="key" type="password" placeholder="API key" aria-label="API key" autocomplete="off"></header>
   <div id="scroll"><main id="chat" aria-label="Messages"></main></div>
   <footer>
     <form id="form" class="composer">
@@ -102,6 +104,7 @@ textarea::placeholder { color: var(--muted); }
         <button id="stop" type="button" hidden>Stop</button>
       </div>
     </form>
+    <p id="queued-input" role="status" hidden></p>
     <p id="status" role="status"></p>
   </footer>
 </section>
@@ -120,6 +123,8 @@ const pendingFiles = [];
 let desktopTools = [];
 let desktopSystem = "";
 let codingWorkspace = false;
+const steering = [], followups = [];
+let stopTools = null;
 const launch = new URLSearchParams(location.hash.slice(1));
 const suppliedKey = launch.get("key");
 let sessionKey = suppliedKey;
@@ -427,12 +432,22 @@ $("form").ondrop = event => {
   attachFiles([...event.dataTransfer.files]);
 };
 function busy(value) {
-  $("send").hidden = value;
+  $("send").hidden = value && !codingWorkspace;
+  $("send").setAttribute("aria-label", value ? "Steer" : "Send");
+  $("prompt").placeholder = value && codingWorkspace
+    ? "Steer the agent · Alt+Enter queues a follow-up" : "Message the model…";
   $("stop").hidden = !value;
   $("clear").disabled = value;
   $("attach").disabled = value;
   $("review").disabled = value;
   $("history").querySelectorAll("button").forEach(button => { button.disabled = value; });
+}
+function showQueuedInput() {
+  const notice = $("queued-input");
+  const counts = [steering.length && `${steering.length} steering`,
+                  followups.length && `${followups.length} follow-up`].filter(Boolean);
+  notice.hidden = !counts.length;
+  notice.textContent = counts.length ? counts.join(" · ") + " queued" : "";
 }
 $("clear").onclick = () => {
   current = null;
@@ -445,7 +460,11 @@ $("clear").onclick = () => {
 };
 function stop() {
   if (!controller) return;
-  if (desktopTools.length) void desktopRequest({action: "cancel"}).catch(() => {});
+  steering.length = followups.length = 0;
+  showQueuedInput();
+  if (desktopTools.length && !stopTools) {
+    stopTools = desktopRequest({action: "cancel"}, AbortSignal.timeout(3000)).catch(() => {});
+  }
   controller.abort();
 }
 $("stop").onclick = stop;
@@ -458,7 +477,8 @@ $("image-dialog").onclick = event => {
 $("prompt").addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    $("form").requestSubmit();
+    if (event.altKey && controller && codingWorkspace) void submitPrompt(true);
+    else $("form").requestSubmit();
   }
 });
 async function modelReply(messages, answer, reply, signal) {
@@ -541,19 +561,37 @@ $("review").onclick = async () => {
 };
 $("form").onsubmit = async event => {
   event.preventDefault();
+  await submitPrompt(false);
+};
+async function submitPrompt(followup) {
   if (preparingImages && !await preparingImages) return;
   const prompt = $("prompt").value.trim();
-  if ((!prompt && !attachments.length) || controller) return;
+  if (!prompt && !attachments.length) return;
   if (!model) { $("status").textContent = "Waiting for a model connection."; return; }
+  if (controller) {
+    if (!codingWorkspace || !prompt) return;
+    const queue = followup ? followups : steering;
+    if (queue.length >= 16) {
+      $("status").textContent = "Input queue is full.";
+      return;
+    }
+    queue.push(prompt);
+    $("prompt").value = "";
+    showQueuedInput();
+    return;
+  }
   const queued = attachments;
+  $("prompt").value = "";
+  attachments = [];
+  renderAttachments();
+  await runTurn(prompt, queued);
+}
+async function runTurn(prompt, queued = []) {
   const fresh = !current;
   if (fresh) current = {title: (prompt || queued[0].name).slice(0, 90), messages: []};
   const user = {role: "user", content: queued.length ? [...queued, {type: "text", text: prompt}] : prompt};
   messageView(user.role, user.content);
   let answer = messageView("assistant");
-  $("prompt").value = "";
-  attachments = [];
-  renderAttachments();
   controller = new AbortController();
   busy(true);
   $("status").textContent = queued.length ? "Preparing image prompt…" : "Preparing prompt…";
@@ -562,12 +600,14 @@ $("form").onsubmit = async event => {
   let pending = [];
   let reply;
   const turnStart = current.messages.length;
-  const interrupted = call => ({
+  const interrupted = (call, content) => ({
     role: "tool", tool_call_id: call.id,
-    content: "Interrupted before a result was recorded. Check workspace state before retrying."
+    content
   });
   function saveTurn() {
-    current.messages.splice(turnStart, Infinity, user, ...steps, ...pending.map(interrupted));
+    const recovery = pending.map(call => interrupted(call,
+      "Interrupted before a result was recorded. Check workspace state before retrying."));
+    current.messages.splice(turnStart, Infinity, user, ...steps, ...recovery);
     if (fresh && !histories.includes(current)) histories.unshift(current);
     void persist(current);
   }
@@ -593,10 +633,16 @@ $("form").onsubmit = async event => {
       if (codingWorkspace) saveTurn();
       if (reply.content) answer = messageView("assistant");
       reply = null;
-      while (pending.length) {
+      while (pending.length && !steering.length) {
         steps.push(await runTool(pending[0], controller.signal));
         pending.shift();
         if (codingWorkspace) saveTurn();
+      }
+      if (steering.length) {
+        steps.push(...pending.map(call => interrupted(call,
+          "Skipped after user steering. This tool was not executed.")));
+        pending = [];
+        break;
       }
     }
     $("status").textContent = "";
@@ -614,12 +660,17 @@ $("form").onsubmit = async event => {
       $("status").textContent = error.message;
     }
   } finally {
+    if (stopTools) await stopTools;
+    stopTools = null;
     controller = null;
     busy(false);
     render();
     $("prompt").focus();
   }
-};
+  const next = steering.length ? steering.splice(0).join("\n\n") : followups.shift();
+  showQueuedInput();
+  if (next) void runTurn(next);
+}
 render();
 const toolsReady = sessionKey
   ? fetch("/desktop/tools", {headers: authHeaders()}).then(response =>
@@ -631,7 +682,8 @@ const toolsReady = sessionKey
       if (data.workspace) {
         historyScope = `${historyKey}:${data.workspace}`;
         codingWorkspace = true;
-        $("review").hidden = false;
+        $("review").hidden = !data.review;
+        $("direct-mode").hidden = !data.direct;
       }
     }
     if (expectsCoding && !codingWorkspace) throw Error("Could not open the coding workspace.");

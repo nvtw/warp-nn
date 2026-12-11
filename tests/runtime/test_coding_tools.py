@@ -2,11 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import subprocess
+import sys
 
 import numpy as np
+import pytest
 
 from warp_nn.runtime.formats.image import write_png_rgb8
-from warp_nn.runtime.services.coding_tools import CodingTools, OpenedImage
+from warp_nn.runtime.services.coding_tools import (
+    CodingTools,
+    OpenedImage,
+    direct_workspace,
+)
 
 
 def test_coding_tools_read_search_write_and_edit(tmp_path):
@@ -165,7 +171,6 @@ def test_directory_approval_grants_session_reads_without_copying(tmp_path):
 
 
 def test_coding_example_requires_explicit_root_and_sandbox(tmp_path, monkeypatch):
-    import pytest
     from examples.coding_agent import main
 
     monkeypatch.setattr(
@@ -187,3 +192,41 @@ def test_coding_example_requires_explicit_root_and_sandbox(tmp_path, monkeypatch
     with pytest.raises(SystemExit) as error:
         main(["unused-model", "--trusted-folder", str(tmp_path)], coding_agent=True)
     assert error.value.code == 2
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux Bash")
+def test_direct_mode_requires_acknowledgment_and_keeps_account_access(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("WARP_NN_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("TEST_DIRECT_WORKSPACE", "account environment")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    with pytest.raises(ValueError, match="confirm direct access"):
+        with direct_workspace(project):
+            pytest.fail("unacknowledged direct access")
+    with direct_workspace(project, acknowledged=True) as (root, state):
+        with pytest.raises(ValueError, match="already using"):
+            with direct_workspace(project, acknowledged=True):
+                pytest.fail("duplicate direct session")
+        tools = CodingTools(root, shell="unsafe", state_dir=state / "logs")
+        try:
+            assert tools.execute(
+                "write_file", {"path": "in-place.txt", "content": "original"}
+            ).startswith("Wrote")
+            assert "Exit code: 0" in tools.execute(
+                "run_command",
+                {"command": 'printf "%s" "$TEST_DIRECT_WORKSPACE" > ../outside.txt'},
+            )
+            assert (project / "in-place.txt").read_text() == "original"
+            assert (tmp_path / "outside.txt").read_text() == "account environment"
+            running = tools.execute(
+                "run_command", {"command": "sleep 30", "wait_seconds": 0}
+            )
+            job = running.split()[2].rstrip(".")
+            assert "command cancelled" in tools.execute(
+                "cancel_command", {"job_id": job}
+            )
+        finally:
+            tools.close()

@@ -36,6 +36,7 @@ mode's extra instruction unless explicitly requested.
 
 import argparse
 import codecs
+from collections import deque
 from contextlib import ExitStack, nullcontext
 import json
 import os
@@ -68,6 +69,7 @@ from warp_nn.runtime.services.coding_tools import (
     CodingTools,
     OpenedImage,
     desktop_directory_prompt,
+    direct_workspace,
 )
 from warp_nn.runtime.sampling import validate_sampling
 
@@ -77,10 +79,15 @@ _REPETITION_LIMIT = 3
 
 
 class _EscapeMonitor:
-    """Watch Esc without blocking model generation or tool execution."""
+    """Read line input while the model or a tool owns the main thread."""
 
-    def __init__(self):
+    def __init__(self, steering=None, followups=None, draft=""):
         self.cancelled = threading.Event()
+        self.steering = steering
+        self.followups = followups
+        self._draft = list(draft)
+        self._escape = None
+        self._escape_sequence = False
         self._done = threading.Event()
         self._terminal_state = None
         self._thread = None
@@ -108,21 +115,101 @@ class _EscapeMonitor:
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self._terminal_state)
 
     def _watch(self):
-        if os.name == "nt":
-            import msvcrt
-
-            while not self._done.wait(0.05):
-                if msvcrt.kbhit() and msvcrt.getwch() == "\x1b":
-                    self.cancelled.set()
-                    return
-        else:
+        if os.name != "nt":
             import select
 
-            while not self._done.is_set():
+            decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")(
+                "replace"
+            )
+
+            def read():
                 readable, _, _ = select.select([sys.stdin], [], [], 0.05)
-                if readable and sys.stdin.read(1) == "\x1b":
-                    self.cancelled.set()
-                    return
+                return (
+                    decoder.decode(os.read(sys.stdin.fileno(), 128)) if readable else ""
+                )
+        else:
+            import msvcrt
+
+            def read():
+                while not self._done.wait(0.01):
+                    if msvcrt.kbhit():
+                        key = msvcrt.getwch()
+                        if key in ("\x00", "\xe0"):
+                            msvcrt.getwch()
+                            return ""
+                        return key
+                    break
+                return ""
+
+        while not self._done.is_set() and not self.cancelled.is_set():
+            for key in read():
+                self._key(key)
+                if self.cancelled.is_set():
+                    break
+            if self._escape is not None and time.monotonic() - self._escape >= 0.06:
+                self._escape = None
+                self.cancelled.set()
+
+    def _key(self, key):
+        if self._escape_sequence:
+            if "@" <= key <= "~":
+                self._escape_sequence = False
+            return
+        if self._escape is not None:
+            self._escape = None
+            if key in ("\r", "\n") and self.steering is not None:
+                self._submit(followup=True)
+            elif key in ("[", "O"):
+                self._escape_sequence = True
+            else:
+                self.cancelled.set()
+            return
+        if key == "\x1b":
+            self._escape = time.monotonic()
+        elif self.steering is not None:
+            if key in ("\r", "\n"):
+                self._submit()
+            elif key in ("\x08", "\x7f"):
+                if self._draft:
+                    self._draft.pop()
+            elif key == "\x15":
+                self._draft.clear()
+            elif key.isprintable() and len(self._draft) < 8192:
+                self._draft.append(key)
+
+    @property
+    def draft(self):
+        return "".join(self._draft)
+
+    def _submit(self, *, followup=False):
+        text = "".join(self._draft).strip()
+        self._draft.clear()
+        if text.startswith("/queue "):
+            text = text[7:].strip()
+            followup = True
+        if not text:
+            return
+        queue = self.followups if followup else self.steering
+        if len(queue) >= 16:
+            print("\n[Input queue is full.]", flush=True)
+            return
+        queue.append(text)
+        label = "Follow-up queued" if followup else "Steering queued"
+        print(f"\n[{label}: {text}]", flush=True)
+
+
+def _read_prompt(draft):
+    if not draft:
+        return input("You: ")
+    try:
+        import readline
+    except ImportError:
+        return draft + input(f"You: {draft}")
+    readline.set_startup_hook(lambda: readline.insert_text(draft))
+    try:
+        return input("You: ")
+    finally:
+        readline.set_startup_hook()
 
 
 def _generate(
@@ -440,7 +527,7 @@ def _enable_command_completion(cleanup, *, multimodal, omni, coding):
         if omni:
             commands.extend(("/audio", "/video"))
     if coding:
-        commands.append("/diff")
+        commands.extend(("/diff", "/compact", "/file"))
 
     def complete(text, index):
         matches = [command for command in commands if command.startswith(text)]
@@ -474,6 +561,9 @@ def _help(multimodal: bool, omni: bool, coding_tools: bool) -> None:
     if coding_tools:
         print("  coding tools are requested naturally in the prompt")
         print("  /diff               write review files for the current workspace")
+        print("  /compact            archive and shorten a text-only context")
+        print("  /file PATH [TEXT]   attach an excerpt from a workspace file")
+        print("  While working: Enter steers, Alt+Enter or /queue TEXT follows up.")
     print("  /help               show this help")
     print("  /quit (/exit)       save and close the chat")
 
@@ -565,14 +655,18 @@ def _main(argv, *, coding_agent, cleanup):
         "--trusted-folder",
         "--cwd",
         type=Path,
-        default=None if coding_agent else Path.cwd(),
         required=False,
         help="Root allowed for coding tools",
     )
     parser.add_argument(
         "--unsafe-shell",
         action="store_true",
-        help="Allow shell commands without containment",
+        help="Work in place with account permissions, after explicit confirmation",
+    )
+    parser.add_argument(
+        "--confirm-direct-access",
+        action="store_true",
+        help="Acknowledge direct account access for unattended use",
     )
     resume = parser.add_mutually_exclusive_group()
     resume.add_argument(
@@ -616,6 +710,7 @@ def _main(argv, *, coding_agent, cleanup):
     if args.cache_capacity is None:
         args.cache_capacity = 32768 if args.coding_agent else 1024
     workspace_session = None
+    direct_state = None
     if args.sandbox_memory_gib < 1 or args.sandbox_workspace_gib < 1:
         parser.error("sandbox memory and workspace budgets must be positive")
     if (args.resume_workspace or args.continue_workspace or args.choose_workspace) and (
@@ -636,8 +731,23 @@ def _main(argv, *, coding_agent, cleanup):
         )
     ):
         parser.error("provide --trusted-folder or --resume-workspace")
-    if coding_agent and args.unsafe_shell:
-        parser.error("the coding-agent example requires sandboxed execution")
+    if args.confirm_direct_access and not args.unsafe_shell:
+        parser.error("--confirm-direct-access requires --unsafe-shell")
+    if args.unsafe_shell:
+        if not args.coding_agent:
+            parser.error("--unsafe-shell requires --tools")
+        if args.workspace_exclude or args.sandbox_read_only:
+            parser.error(
+                "workspace exclusions and sandbox read-only paths require sandboxed mode"
+            )
+        try:
+            args.trusted_folder, direct_state = cleanup.enter_context(
+                direct_workspace(
+                    args.trusted_folder, acknowledged=args.confirm_direct_access
+                )
+            )
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     if args.coding_agent and not args.unsafe_shell:
         from warp_nn.runtime.services.sandbox import is_sandbox_available
 
@@ -651,42 +761,37 @@ def _main(argv, *, coding_agent, cleanup):
         ]
     except OSError as error:
         parser.error(str(error))
-    if args.coding_agent:
-        if not args.unsafe_shell or args.resume_workspace:
-            from warp_nn.runtime.services.workspace_session import WorkspaceSession
+    if args.coding_agent and not args.unsafe_shell:
+        from warp_nn.runtime.services.workspace_session import WorkspaceSession
 
-            try:
-                if args.continue_workspace or args.choose_workspace:
-                    paths = WorkspaceSession.recent(args.trusted_folder or Path.cwd())
-                    if not paths:
-                        parser.error("no retained coding workspaces for this project")
-                    args.resume_workspace = (
-                        paths[0]
-                        if args.continue_workspace
-                        else _resume_workspace(paths)
-                    )
-                    if args.resume_workspace is None:
-                        return
-                workspace_session = (
-                    WorkspaceSession(args.resume_workspace.expanduser())
-                    if args.resume_workspace
-                    else WorkspaceSession.create(
-                        args.trusted_folder,
-                        exclude=args.workspace_exclude,
-                        max_bytes=args.sandbox_workspace_gib * 1024**3,
-                        parent=WorkspaceSession.state_directory(),
-                    )
+        try:
+            if args.continue_workspace or args.choose_workspace:
+                paths = WorkspaceSession.recent(args.trusted_folder or Path.cwd())
+                if not paths:
+                    parser.error("no retained coding workspaces for this project")
+                args.resume_workspace = (
+                    paths[0] if args.continue_workspace else _resume_workspace(paths)
                 )
-            except (OSError, ValueError) as error:
-                parser.error(str(error))
-            args.trusted_folder = workspace_session.root
-            cleanup.callback(workspace_session.close)
-            print(f"Disposable workspace: {workspace_session.root}")
-            print(
-                f"Session retained in {workspace_session.directory}; original repository is unchanged."
+                if args.resume_workspace is None:
+                    return
+            workspace_session = (
+                WorkspaceSession(args.resume_workspace.expanduser())
+                if args.resume_workspace
+                else WorkspaceSession.create(
+                    args.trusted_folder or Path.cwd(),
+                    exclude=args.workspace_exclude,
+                    max_bytes=args.sandbox_workspace_gib * 1024**3,
+                    parent=WorkspaceSession.state_directory(),
+                )
             )
-        else:
-            args.trusted_folder = args.trusted_folder.expanduser().resolve()
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        args.trusted_folder = workspace_session.root
+        cleanup.callback(workspace_session.close)
+        print(f"Disposable workspace: {workspace_session.root}")
+        print(
+            f"Session retained in {workspace_session.directory}; original repository is unchanged."
+        )
     multimodal = args.multimodal or args.vision_path is not None
     processor = create_multimodal_processor(args.model_dir) if multimodal else None
     tokenizer = processor.tokenizer if processor else create_tokenizer(args.model_dir)
@@ -695,7 +800,7 @@ def _main(argv, *, coding_agent, cleanup):
     )
     directory_prompt = (
         desktop_directory_prompt()
-        if workspace_session and args.prompt is None
+        if (workspace_session or direct_state) and args.prompt is None
         else None
     )
     thinking = (
@@ -755,6 +860,7 @@ def _main(argv, *, coding_agent, cleanup):
             system = coding_system_prompt(
                 system,
                 workspace=workspace_session,
+                direct_root=args.trusted_folder if direct_state else None,
                 open_images=open_images,
                 directory_prompt=directory_prompt is not None,
                 read_only=args.sandbox_read_only,
@@ -768,6 +874,12 @@ def _main(argv, *, coding_agent, cleanup):
             chat_dir / workspace_session.directory.name
             if chat_dir is not None
             else workspace_session.directory / "chats"
+        )
+    elif direct_state:
+        chat_dir = (
+            chat_dir / f"direct-{direct_state.name}"
+            if chat_dir
+            else direct_state / "chats"
         )
     session_store = ChatSessionStore(args.model_dir, chat_dir)
     session_id = session_store.new_id()
@@ -790,8 +902,6 @@ def _main(argv, *, coding_agent, cleanup):
     cached_ids = []
     cached_media_count = 0
     chat_encoder = ChatEncodingCache(tokenizer)
-    if args.unsafe_shell and not args.coding_agent:
-        parser.error("--unsafe-shell requires --tools")
     shell = "unsafe" if args.unsafe_shell else "sandbox"
     from warp_nn.runtime.services.sandbox import SandboxLimits
 
@@ -806,9 +916,13 @@ def _main(argv, *, coding_agent, cleanup):
             read_only=args.sandbox_read_only,
             open_images=open_images,
             directory_prompt=directory_prompt,
-            state_dir=workspace_session.directory / "logs"
-            if workspace_session
-            else None,
+            state_dir=(
+                workspace_session.directory / "logs"
+                if workspace_session
+                else direct_state / "logs"
+                if direct_state
+                else None
+            ),
         )
         if args.coding_agent
         else None
@@ -870,28 +984,80 @@ def _main(argv, *, coding_agent, cleanup):
         "The first response may spend a few minutes compiling Warp kernels with no GPU activity."
     )
     if coding_tools:
-        print(f"Coding tools confined to trusted folder {coding_tools.root}.")
+        print(f"Coding project: {coding_tools.root}")
+        if args.prompt is None:
+            print(
+                "While working, type and press Enter to steer or Alt+Enter to queue a follow-up."
+            )
         if directory_prompt is not None:
             print("External folder requests open a desktop approval dialog.")
-        if coding_tools.shell == "unsafe":
-            print(
-                "Warning: shell commands are unsandboxed and can modify files outside that folder."
-            )
-        elif not coding_tools.shell_available:
+        if not coding_tools.shell_available:
             print(
                 "Sandboxed shell unavailable on this host; command execution is disabled."
             )
     prompts = iter([args.prompt]) if args.prompt is not None else None
+    steering, followups = deque(), deque()
+    input_draft = ""
+    last_context = None
+    encode_options = {
+        "enable_thinking": thinking,
+        "tools": coding_tools.schemas if coding_tools else None,
+        "reasoning_effort": args.reasoning_effort,
+    }
+
+    def compact_context(prompt_length=None):
+        nonlocal cached_media_count, last_context
+        if not any(message["role"] == "assistant" for message in messages) or any(
+            isinstance(message.get("content"), list) for message in messages
+        ):
+            return False
+        from warp_nn.runtime.services.agent_context import compact_messages
+
+        def encode(items):
+            return tokenizer.encode_chat(items, **encode_options)
+
+        if prompt_length is None:
+            prompt_length = len(encode(messages))
+        compacted = compact_messages(
+            messages,
+            encode,
+            min(int(args.cache_capacity * 0.45), prompt_length - 1),
+            coding_tools.checkpoint,
+        )
+        if compacted is None:
+            return False
+        archive = coding_tools.state_dir / f"context-{time.time_ns()}.json"
+        archive.write_text(
+            json.dumps(messages, ensure_ascii=False, default=str), encoding="utf-8"
+        )
+        messages[:] = compacted
+        cached_ids.clear()
+        cached_media_count = 0
+        last_context = None
+        chat_encoder.reset()
+        save_session()
+        print(f"[Context compacted; full history retained in {archive}.]")
+        return True
+
     if prompts is None:
         _enable_command_completion(
             cleanup,
             multimodal=processor is not None,
             omni=hasattr(processor, "audio_config"),
-            coding=workspace_session is not None,
+            coding=coding_tools is not None,
         )
     while True:
         try:
-            prompt = (next(prompts) if prompts is not None else input("You: ")).strip()
+            if steering:
+                prompt = "\n\n".join(steering)
+                steering.clear()
+            elif followups:
+                prompt = followups.popleft()
+            else:
+                prompt = (
+                    next(prompts) if prompts is not None else _read_prompt(input_draft)
+                ).strip()
+                input_draft = ""
         except (EOFError, KeyboardInterrupt, StopIteration):
             print()
             break
@@ -913,9 +1079,10 @@ def _main(argv, *, coding_agent, cleanup):
                 continue
             messages = (
                 _continue_history(document, system)
-                if workspace_session
+                if workspace_session or direct_state
                 else _portable_history(document)
             )
+            last_context = None
             session_id = str(document["id"])
             pending_media.clear()
             cached_ids.clear()
@@ -931,22 +1098,53 @@ def _main(argv, *, coding_agent, cleanup):
             continue
         if prompt == "/session":
             print(f"Chat: {session_id} · Model: {Path(session_store.model).name}")
+            if last_context is not None:
+                print(
+                    f"Last prompt: {last_context:,} / {args.cache_capacity:,} context tokens"
+                )
             if workspace_session:
                 print(f"Workspace: {workspace_session.directory}")
             continue
         if prompt == "/diff" and workspace_session:
             _review_workspace(workspace_session, show_changes=True)
             continue
+        if prompt == "/compact" and coding_tools:
+            try:
+                if not compact_context():
+                    print(
+                        "This conversation has no compactable text context or its instructions exceed the budget."
+                    )
+            except (OSError, ValueError) as error:
+                print(f"[Could not compact context: {error}]")
+            continue
         if prompt in ("/clear", "/new"):
             save_session()
             session_id = session_store.new_id()
             messages = [] if system is None else [{"role": "system", "content": system}]
             pending_media.clear()
+            last_context = None
             cached_ids.clear()
             cached_media_count = 0
             chat_encoder.reset()
             print("Started a new chat. The previous chat remains saved.")
             continue
+
+        if coding_tools and (prompt == "/file" or prompt.startswith("/file ")):
+            try:
+                path, question = _parse_media_command(prompt, "file")
+            except ValueError as error:
+                print(error)
+                continue
+            result = coding_tools.execute(
+                "read_file", {"path": str(path), "line_end": 100}
+            )
+            if result.startswith("Error:"):
+                print(result)
+                continue
+            excerpt = result[:6000]
+            if len(result) > len(excerpt):
+                excerpt += "\n[Excerpt truncated; use read_file for more.]"
+            prompt = f"{question or 'Review this file.'}\n\nFile excerpt from {str(path)!r}:\n{excerpt}"
 
         if prompt in ("/images", "/media"):
             selected = (
@@ -1006,13 +1204,13 @@ def _main(argv, *, coding_agent, cleanup):
         pending_media.clear()
         messages.append({"role": "user", "content": content})
         save_session()
-        with _EscapeMonitor() as cancel:
+        monitor = (
+            _EscapeMonitor(steering, followups, input_draft)
+            if coding_tools and prompts is None
+            else _EscapeMonitor()
+        )
+        with monitor as cancel:
             for tool_round in range(args.max_tool_rounds):
-                encode_options = {
-                    "enable_thinking": thinking,
-                    "tools": coding_tools.schemas if coding_tools else None,
-                    "reasoning_effort": args.reasoning_effort,
-                }
                 try:
                     token_ids, multimodal_prompt = _prepare_chat_prompt(
                         processor,
@@ -1030,36 +1228,12 @@ def _main(argv, *, coding_agent, cleanup):
                     break
                 if (
                     coding_tools
-                    and processor is None
                     and len(token_ids) > args.cache_capacity * 0.6
+                    and compact_context(len(token_ids))
                 ):
-                    from warp_nn.runtime.services.agent_context import compact_messages
-
-                    def encode(items):
-                        return tokenizer.encode_chat(items, **encode_options)
-
-                    compacted = compact_messages(
-                        messages,
-                        encode,
-                        int(args.cache_capacity * 0.45),
-                        coding_tools.checkpoint,
-                    )
-                    if compacted is not None:
-                        archive = (
-                            coding_tools.state_dir / f"context-{time.time_ns()}.json"
-                        )
-                        archive.write_text(
-                            json.dumps(messages, ensure_ascii=False, default=str)
-                        )
-                        messages[:] = compacted
-                        cached_ids.clear()
-                        cached_media_count = 0
-                        chat_encoder.reset()
-                        token_ids = chat_encoder.encode_chat(messages, **encode_options)
-                        save_session()
-                        print(
-                            f"[Context compacted; full history retained in {archive}.]"
-                        )
+                    token_ids = chat_encoder.encode_chat(messages, **encode_options)
+                    multimodal_prompt = None
+                last_context = len(token_ids)
                 if len(token_ids) >= args.cache_capacity:
                     if tool_round == 0:
                         messages.pop()
@@ -1178,6 +1352,16 @@ def _main(argv, *, coding_agent, cleanup):
                 messages.append(message)
                 save_session()
                 for call, tool_call in zip(calls, tool_calls):
+                    if steering:
+                        message.pop("_raw_token_ids", None)
+                        repair_interrupted_tool_calls(
+                            messages,
+                            reason="Skipped after user steering. This tool was not executed.",
+                        )
+                        cached_ids.clear()
+                        chat_encoder.reset()
+                        save_session()
+                        break
                     print(
                         f"[tool] {call['name']}({json.dumps(call['arguments'], ensure_ascii=False)})"
                     )
@@ -1209,10 +1393,16 @@ def _main(argv, *, coding_agent, cleanup):
                         save_session()
                         print("[Cancelled.]")
                         break
-                if cancel.cancelled.is_set():
+                if cancel.cancelled.is_set() or steering:
                     break
                 if tool_round == args.max_tool_rounds - 1:
                     print(f"[Stopped after {args.max_tool_rounds} tool rounds.]")
+        if monitor.cancelled.is_set():
+            steering.clear()
+            followups.clear()
+            input_draft = ""
+        else:
+            input_draft = monitor.draft
 
 
 if __name__ == "__main__":
