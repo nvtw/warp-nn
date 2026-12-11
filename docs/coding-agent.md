@@ -89,6 +89,9 @@ profile and server port with `--resume-workspace DIRECTORY`.
 
 ## Tools and longer tasks
 
+The core tools are `read_file`, `run_command`, `edit_file` and `write_file`.
+Use file tools to explore, exact edits for targeted changes, and Bash for checks.
+
 - `list_files` and `search_files` return deterministic pages with explicit next
   offsets. Search supports literal strings, regex (with an installed ripgrep),
   filename globs and up to five surrounding lines. Offsets count output records;
@@ -102,7 +105,8 @@ profile and server port with `--resume-workspace DIRECTORY`.
 - `read_file` returns numbered lines, a SHA256 and a continuation marker. Text
   tools accept files up to 4 MiB; use a bounded command for larger data.
 - `write_file` atomically replaces a file. `edit_file` applies one exact replacement
-  or several replacements together; if any match fails, nothing is written.
+  or several replacements together. Every match must be unique in the original
+  file and edits in one batch must be disjoint.
   An optional `expected_sha256` rejects stale edits. This is per-file atomicity,
   not a multi-file transaction.
 - `run_command` returns quickly with a job ID for longer commands. Use

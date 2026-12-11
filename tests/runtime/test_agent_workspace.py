@@ -86,6 +86,34 @@ def test_edits_are_atomic_and_reject_stale_hash(tmp_path):
     assert path.read_text() == "one\ntwo\n"
 
 
+def test_batch_edits_match_original_text_and_reject_overlaps(tmp_path):
+    files = WorkspaceFiles(tmp_path)
+    path = tmp_path / "script"
+    path.write_text("foo bar baz\n")
+
+    files.edit_file(
+        "script",
+        edits=[
+            {"old_text": "foo", "new_text": "bar"},
+            {"old_text": "bar", "new_text": "qux"},
+        ],
+    )
+    assert path.read_text() == "bar qux baz\n"
+    with pytest.raises(ValueError, match="overlap"):
+        files.edit_file(
+            "script",
+            edits=[
+                {"old_text": "bar qux", "new_text": "left"},
+                {"old_text": "qux baz", "new_text": "right"},
+            ],
+        )
+    assert path.read_text() == "bar qux baz\n"
+    path.write_text("aaa\n")
+    with pytest.raises(ValueError, match="more than once"):
+        files.edit_file("script", old_text="aa", new_text="b")
+    assert path.read_text() == "aaa\n"
+
+
 def test_pages_have_stable_offsets_and_file_read_limits(tmp_path):
     files = WorkspaceFiles(tmp_path)
     for name in ("c", "a", "b"):

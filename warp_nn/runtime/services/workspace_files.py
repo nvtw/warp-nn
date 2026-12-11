@@ -395,19 +395,33 @@ class WorkspaceFiles:
             or len(replacements) > 100
         ):
             raise ValueError("provide between 1 and 100 edits")
+        spans = []
         for edit in replacements:
             old, new = edit["old_text"], edit["new_text"]
             if not isinstance(old, str) or not old or not isinstance(new, str):
                 raise ValueError(
                     "old_text must be non-empty and new_text must be a string"
                 )
-            if text.count(old) != 1:
+            start = text.find(old)
+            if start < 0:
+                raise ValueError("old_text occurs 0 times in the original file")
+            if text.find(old, start + 1) >= 0:
+                raise ValueError("old_text matches more than once in the original file")
+            spans.append((start, start + len(old), new))
+        result = []
+        cursor = 0
+        for start, stop, replacement in sorted(spans):
+            if start < cursor:
                 raise ValueError(
-                    f"old_text occurs {text.count(old)} times; expected exactly once"
+                    "edits overlap in the original file; combine them into one edit"
                 )
-            text = text.replace(old, new, 1)
+            result.extend((text[cursor:start], replacement))
+            cursor = stop
+        result.append(text[cursor:])
         self.replace(
-            path, text.encode(), expected_sha256 or hashlib.sha256(data).hexdigest()
+            path,
+            "".join(result).encode(),
+            expected_sha256 or hashlib.sha256(data).hexdigest(),
         )
         return f"Edited {path} ({len(replacements)} replacements)"
 

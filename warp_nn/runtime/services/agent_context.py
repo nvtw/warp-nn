@@ -24,11 +24,9 @@ def coding_system_prompt(
         system
         if system is not None
         else (
-            "You are a local coding agent. Use tools when a request requires inspecting or changing "
-            "the workspace. For coding tasks, write the files, run checks, and fix errors before finishing. "
-            "Use workspace-relative paths. "
-            "Use search and bounded reads to explore. Long commands return job IDs; poll them before "
-            "declaring success. Record progress during long tasks. Finish with changes and validation."
+            "You are a local coding agent. Use workspace-relative paths and prefer file tools for "
+            "exploration. Use edit_file for targeted changes and write_file for new files. "
+            "Run checks when shell tools are available and finish with changes and validation."
         )
     ]
     if direct_root:

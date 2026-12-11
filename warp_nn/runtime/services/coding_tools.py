@@ -100,13 +100,13 @@ def _schema(name, description, properties, required=()):
 FILE_TOOL_SCHEMAS = (
     _schema(
         "set_executable",
-        "Make a compiled workspace artifact or script executable safely. Use this if a compiled program reports Permission denied; chmod is blocked.",
+        "Make a workspace file executable when chmod is blocked.",
         {"path": {"type": "string"}},
         ("path",),
     ),
     _schema(
         "read_file",
-        "Read numbered lines from a UTF-8 text file in the trusted folder.",
+        "Read numbered text lines and SHA256. Continue at the returned line_start.",
         {
             "path": {"type": "string"},
             "line_start": {"type": "integer", "minimum": 1},
@@ -116,7 +116,7 @@ FILE_TOOL_SCHEMAS = (
     ),
     _schema(
         "list_files",
-        "List files deterministically. Use offset to retrieve subsequent pages.",
+        "Find files by glob. Page with offset.",
         {
             "path": {"type": "string", "default": "."},
             "pattern": {"type": "string", "default": "*"},
@@ -127,7 +127,7 @@ FILE_TOOL_SCHEMAS = (
     ),
     _schema(
         "search_files",
-        "Search text files, optionally using regex and surrounding lines. Use offset for more results.",
+        "Find matching lines by literal or regex. Page with offset.",
         {
             "query": {"type": "string"},
             "path": {"type": "string", "default": "."},
@@ -142,7 +142,7 @@ FILE_TOOL_SCHEMAS = (
     ),
     _schema(
         "write_file",
-        "Create or replace a UTF-8 text file in the trusted folder.",
+        "Create or overwrite a UTF-8 file.",
         {
             "path": {"type": "string"},
             "content": {"type": "string"},
@@ -152,7 +152,7 @@ FILE_TOOL_SCHEMAS = (
     ),
     _schema(
         "edit_file",
-        "Atomically apply one exact replacement or an edits array. All edits must match once; otherwise nothing changes. Use the SHA256 from read_file to reject stale edits.",
+        "Replace exact text. Batch disjoint edits that each match once in the original.",
         {
             "path": {"type": "string"},
             "old_text": {"type": "string"},
@@ -160,6 +160,7 @@ FILE_TOOL_SCHEMAS = (
             "expected_sha256": {"type": "string"},
             "edits": {
                 "type": "array",
+                "description": "Use instead of the single-edit fields.",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -177,13 +178,13 @@ FILE_TOOL_SCHEMAS = (
 
 OPEN_IMAGE_SCHEMA = _schema(
     "open_image",
-    "See the visual contents of a PNG. Use a workspace-relative path or an absolute path in a user-approved folder.",
+    "View a PNG from the workspace or an approved folder.",
     {"path": {"type": "string"}},
     ("path",),
 )
 REQUEST_DIRECTORY_SCHEMA = _schema(
     "request_directory",
-    "Ask the user in a desktop dialog for read-only access to an external directory needed for their request.",
+    "Ask for read-only access to an external directory.",
     {"path": {"type": "string"}, "reason": {"type": "string"}},
     ("path", "reason"),
 )
@@ -231,7 +232,7 @@ class OpenedImage:
 
 COMMAND_TOOL_SCHEMA = _schema(
     "run_command",
-    "Run a sandboxed shell command in the trusted folder, without network or host display access.",
+    "Run sandboxed Bash. Poll unfinished jobs for the exit code.",
     {
         "command": {"type": "string"},
         "timeout": {"type": "number", "minimum": 0.1, "maximum": 3600},
@@ -242,7 +243,7 @@ COMMAND_TOOL_SCHEMA = _schema(
 
 DIRECT_COMMAND_TOOL_SCHEMA = _schema(
     "run_command",
-    "Run a shell command in the original project with the launching account's permissions.",
+    "Run Bash with account permissions. Poll unfinished jobs for the exit code.",
     COMMAND_TOOL_SCHEMA["function"]["parameters"]["properties"],
     ("command",),
 )
@@ -250,7 +251,7 @@ DIRECT_COMMAND_TOOL_SCHEMA = _schema(
 
 PROGRESS_TOOL_SCHEMA = _schema(
     "save_progress",
-    "Save a concise durable checkpoint: task, constraints, discoveries, changed files, tests and next steps. Update before a long sequence of tools.",
+    "Save task progress, constraints, and next steps for later turns.",
     {"summary": {"type": "string"}},
     ("summary",),
 )
@@ -258,7 +259,7 @@ PROGRESS_TOOL_SCHEMA = _schema(
 JOB_TOOL_SCHEMAS = (
     _schema(
         "poll_command",
-        "Wait briefly for a command job and retrieve its status and output.",
+        "Get command status, exit code, and output.",
         {
             "job_id": {"type": "string"},
             "wait_seconds": {"type": "number", "minimum": 0, "maximum": 10},
@@ -267,7 +268,7 @@ JOB_TOOL_SCHEMAS = (
     ),
     _schema(
         "read_command_log",
-        "Read a retained command log by byte offset, or tail its last bytes.",
+        "Read a command log by byte offset or from the end.",
         {
             "job_id": {"type": "string"},
             "offset": {"type": "integer", "minimum": 0},
@@ -278,7 +279,7 @@ JOB_TOOL_SCHEMAS = (
     ),
     _schema(
         "cancel_command",
-        "Stop a running command and all of its children.",
+        "Stop a command job.",
         {"job_id": {"type": "string"}},
         ("job_id",),
     ),
