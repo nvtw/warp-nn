@@ -32,7 +32,7 @@ def choose_workspace():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("chat", "image", "agent", "gui"))
+    parser.add_argument("mode", choices=("chat", "image", "agent", "gui", "agent-gui"))
     mode = parser.parse_args().mode
     model = (
         Path(
@@ -49,10 +49,20 @@ def main():
             f"Qwen4 checkpoint not found at {model}. Set WARP_NN_QWEN4_MODEL to its folder."
         )
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    if mode == "gui":
+    if mode in ("gui", "agent-gui"):
         from examples.qwen_gui import main as gui
 
-        return gui([str(model)])
+        args = [str(model)]
+        if mode == "agent-gui":
+            session = os.environ.get("WARP_NN_QWEN4_SESSION")
+            if session:
+                args.extend(("--resume-workspace", session))
+            else:
+                folder = choose_workspace()
+                if not folder:
+                    return
+                args.extend(("--trusted-folder", folder))
+        return gui(args)
 
     args = [str(model), "--cache-capacity", "131072" if mode == "agent" else "32768"]
     if mode != "chat":

@@ -3,6 +3,8 @@ setlocal
 cd /d "%~dp0.."
 if /i "%~1"=="agent" (
     wsl.exe bash ./launchers/Qwen4-Coding-Agent-with-Images.sh
+) else if /i "%~1"=="agent-gui" (
+    wsl.exe bash ./launchers/Qwen4-Desktop-Coding-Agent.sh
 ) else (
     if not defined WARP_NN_QWEN4_PYTHON (
         if exist ".venv\Scripts\python.exe" (

@@ -135,6 +135,35 @@ class ChatSessionStore:
         )
 
 
+def repair_interrupted_tool_calls(messages):
+    """Keep completed tool results and close any pending calls without replaying them."""
+    pending = {}
+    index = 0
+    while index <= len(messages):
+        message = messages[index] if index < len(messages) else {}
+        if message.get("role") == "tool":
+            pending.pop(message.get("tool_call_id"), None)
+        else:
+            if pending:
+                results = [
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": "Interrupted before a result was recorded. Check workspace state before retrying.",
+                    }
+                    for call_id in pending
+                ]
+                messages[index:index] = results
+                index += len(results)
+            calls = message.get("tool_calls")
+            pending = {
+                call["id"]: None
+                for call in (calls if isinstance(calls, list) else ())
+                if isinstance(call, Mapping) and isinstance(call.get("id"), str)
+            }
+        index += 1
+
+
 class Tokenizer(Protocol):
     eos_token_id: int
     eos_token_ids: tuple[int, ...]

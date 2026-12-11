@@ -298,9 +298,12 @@ class CodingTools:
         path = self.state_dir / "progress.txt"
         return path.read_text() if path.exists() else ""
 
-    def close(self):
-        for job in self.jobs.values():
+    def cancel_jobs(self):
+        for job in tuple(self.jobs.values()):
             job["cancel"].set()
+
+    def close(self):
+        self.cancel_jobs()
         for job in self.jobs.values():
             job["thread"].join(timeout=5)
         atexit.unregister(self.close)

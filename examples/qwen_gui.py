@@ -5,6 +5,7 @@
 
 import argparse
 import base64
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import secrets
@@ -21,17 +22,51 @@ class DesktopTools:
 
     names = {"list_files", "read_file", "open_image", "request_directory"}
 
-    def __init__(self, tools):
+    def __init__(self, tools, *, workspace=None, system=None):
         self.tools = tools
+        self.workspace = workspace
+        self.system = system
         self.schemas = [
-            entry for entry in tools.schemas if entry["function"]["name"] in self.names
+            entry
+            for entry in tools.schemas
+            if workspace or entry["function"]["name"] in self.names
         ]
         self.enabled = {entry["function"]["name"] for entry in self.schemas}
         self.lock = threading.Lock()
+        self.cancelled = threading.Event()
+        self.closed = False
+
+    def describe(self):
+        return {
+            "tools": self.schemas,
+            "system": self.system,
+            "workspace": self.workspace.directory.name if self.workspace else None,
+        }
+
+    def close(self):
+        self.closed = True
+        self.cancelled.set()
+        self.tools.cancel_jobs()
+        with self.lock:
+            self.tools.close()
+            if self.workspace:
+                try:
+                    patch = self.workspace.review()
+                    print(f"Review changes in {patch}.", flush=True)
+                except (OSError, ValueError) as error:
+                    print(f"Could not write workspace review: {error}", flush=True)
 
     def execute(self, request):
         from warp_nn.runtime.services.coding_tools import OpenedImage
 
+        if request.get("action") == "cancel":
+            self.cancelled.set()
+            self.tools.cancel_jobs()
+            return "Stopped."
+        if request.get("action") == "review" and self.workspace:
+            with self.lock:
+                patch = self.workspace.review()
+            return f"Review patch: {patch}\nEdited files: {self.workspace.root}"
         name, arguments = request.get("name"), request.get("arguments")
         if (
             not isinstance(name, str)
@@ -40,7 +75,12 @@ class DesktopTools:
         ):
             return "Error: unsupported desktop tool call"
         with self.lock:
-            result = self.tools.execute(name, arguments)
+            if self.closed:
+                return "Error: desktop session closed"
+            self.cancelled.clear()
+            result = self.tools.execute(
+                name, arguments, cancelled=self.cancelled.is_set
+            )
             if isinstance(result, OpenedImage):
                 png = base64.b64encode(result.snapshot.read_bytes()).decode("ascii")
                 return [
@@ -95,7 +135,9 @@ def open_chat(url, *, own_window=False):
                 f"--app={url}",
             ]
         )
-    if not webbrowser.open(url):
+    if os.environ.get("WSL_DISTRO_NAME") and (explorer := shutil.which("explorer.exe")):
+        subprocess.Popen([explorer, url])
+    elif not webbrowser.open(url):
         print(f"Open {url} in your browser.", flush=True)
     return None
 
@@ -120,8 +162,17 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--cache-capacity", type=int, default=32768)
     parser.add_argument("--max-tokens", type=int, default=4096)
+    coding = parser.add_mutually_exclusive_group()
+    coding.add_argument(
+        "--trusted-folder", type=Path, help="Start coding in a disposable copy"
+    )
+    coding.add_argument(
+        "--resume-workspace", type=Path, help="Reopen a retained coding workspace"
+    )
     args = parser.parse_args(argv)
     if args.url:
+        if args.trusted_folder or args.resume_workspace:
+            parser.error("coding options require the local inference server")
         url = urlsplit(args.url)
         if url.scheme not in ("http", "https") or not url.hostname:
             parser.error("--url requires an HTTP or HTTPS server URL")
@@ -139,28 +190,74 @@ def main(argv=None):
     )
 
     key = secrets.token_urlsafe(32)
-    with tempfile.TemporaryDirectory(prefix="warp-nn-desktop-") as directory:
-        state = Path(directory)
-        workspace = state / "workspace"
-        workspace.mkdir()
+    with ExitStack() as cleanup:
+        coding_workspace = None
+        system = None
         prompt = desktop_directory_prompt() if os.open in os.supports_dir_fd else None
-        tools = (
-            CodingTools(
-                workspace,
-                shell="none",
-                state_dir=state / "state",
-                open_images=True,
-                directory_prompt=prompt,
+        if args.trusted_folder or args.resume_workspace:
+            from warp_nn.runtime.services.agent_context import coding_system_prompt
+            from warp_nn.runtime.services.sandbox import is_sandbox_available
+
+            if not is_sandbox_available():
+                parser.error(
+                    "sandboxed coding needs Linux or WSL with Landlock ABI >= 6, libseccomp and Bash"
+                )
+            from warp_nn.runtime.services.workspace_session import WorkspaceSession
+
+            try:
+                coding_workspace = (
+                    WorkspaceSession(args.resume_workspace.expanduser())
+                    if args.resume_workspace
+                    else WorkspaceSession.create(
+                        args.trusted_folder, parent=WorkspaceSession.state_directory()
+                    )
+                )
+                cleanup.callback(coding_workspace.close)
+                system = coding_system_prompt(
+                    workspace=coding_workspace,
+                    open_images=True,
+                    directory_prompt=prompt is not None,
+                )
+                coding_workspace.mark_used()
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+            workspace = coding_workspace.root
+            state = coding_workspace.directory / "logs"
+            print(f"Disposable workspace: {workspace}", flush=True)
+        else:
+            state = Path(
+                cleanup.enter_context(
+                    tempfile.TemporaryDirectory(prefix="warp-nn-desktop-")
+                )
             )
-            if prompt
+            workspace = state / "workspace"
+            workspace.mkdir()
+            state /= "state"
+        backend = (
+            DesktopTools(
+                CodingTools(
+                    workspace,
+                    shell="sandbox" if coding_workspace else "none",
+                    state_dir=state,
+                    open_images=True,
+                    directory_prompt=prompt,
+                ),
+                workspace=coding_workspace,
+                system=system,
+            )
+            if coding_workspace or prompt
             else None
         )
+        if backend:
+            cleanup.callback(backend.close)
 
         def show(server):
-            if tools is not None:
-                server.desktop_tools = DesktopTools(tools)
+            if backend is not None:
+                server.desktop_tools = backend
+            suffix = "&coding=1" if coding_workspace else ""
             window = open_chat(
-                f"http://127.0.0.1:{server.server_port}/#key={key}", own_window=True
+                f"http://127.0.0.1:{server.server_port}/#key={key}{suffix}",
+                own_window=True,
             )
             if window is not None:
 
@@ -170,29 +267,25 @@ def main(argv=None):
 
                 threading.Thread(target=close_server, daemon=True).start()
 
-        try:
-            serve(
-                [
-                    str(args.model_dir.expanduser()),
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(args.port),
-                    "--device",
-                    args.device,
-                    "--cache-capacity",
-                    str(args.cache_capacity),
-                    "--max-new-tokens",
-                    str(args.max_tokens),
-                    "--no-thinking",
-                    "--api-key",
-                    key,
-                ],
-                on_ready=show,
-            )
-        finally:
-            if tools is not None:
-                tools.close()
+        serve(
+            [
+                str(args.model_dir.expanduser()),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(args.port),
+                "--device",
+                args.device,
+                "--cache-capacity",
+                str(args.cache_capacity),
+                "--max-new-tokens",
+                str(args.max_tokens),
+                "--no-thinking",
+                "--api-key",
+                key,
+            ],
+            on_ready=show,
+        )
 
 
 if __name__ == "__main__":

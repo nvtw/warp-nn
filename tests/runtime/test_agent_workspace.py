@@ -129,6 +129,26 @@ def test_disposable_copy_breaks_links_and_protects_source(tmp_path):
         shutil.rmtree(session.directory)
 
 
+def test_retained_workspaces_are_discovered_by_project(tmp_path, monkeypatch):
+    monkeypatch.setenv("WARP_NN_STATE_HOME", str(tmp_path / "state"))
+    project = tmp_path / "project"
+    project.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    parent = WorkspaceSession.state_directory()
+    first = WorkspaceSession.create(project, parent=parent)
+    second = WorkspaceSession.create(project, parent=parent)
+    separate = WorkspaceSession.create(other, parent=parent)
+    try:
+        assert WorkspaceSession.recent(project) == [second.directory, first.directory]
+        assert WorkspaceSession.recent(other) == [separate.directory]
+        first.mark_used()
+        assert WorkspaceSession.recent(project)[0] == first.directory
+    finally:
+        for session in (first, second, separate):
+            session.close()
+
+
 def test_compaction_preserves_instructions_and_complete_tool_pairs():
     messages = [
         {"role": "system", "content": "Keep constraints"},
@@ -185,7 +205,9 @@ def test_isolated_file_worker_and_regex_search(tmp_path):
         if tools._rg:
             assert "src/0.py:1:value=0" in result and "offset=2" in result
         else:
-            assert result == "Error: regex search requires the system ripgrep executable"
+            assert (
+                result == "Error: regex search requires the system ripgrep executable"
+            )
         result = tools.execute(
             "search_files", {"query": "value=", "offset": 2, "max_results": 2}
         )

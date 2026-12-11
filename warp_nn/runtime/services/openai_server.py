@@ -802,7 +802,7 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
         ):
             try:
                 self._authorize()
-                self._json(200, {"tools": self._server.desktop_tools.schemas})
+                self._json(200, self._server.desktop_tools.describe())
             except APIError as error:
                 self._error(error)
         else:

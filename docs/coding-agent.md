@@ -16,8 +16,8 @@ per request, with a 32,768-token context; both are configurable.
   --trusted-folder /path/to/repository
 ```
 
-The example creates a **disposable copy** and prints its session directory,
-usually `/tmp/warp-nn-agent-...`. It retains the workspace, an unchanged baseline,
+The example creates a **disposable copy** and prints its session directory in the
+Warp-NN application state directory. It retains the workspace, an unchanged baseline,
 command logs, progress checkpoints and review files. It does not apply changes to
 the source repository. On normal exit, inspect `changes.txt`, `changes.patch` and
 the edited files in `workspace/`. Review changes before applying selected hunks
@@ -39,19 +39,40 @@ Resume the retained workspace and its progress checkpoint:
 
 ```bash
 .venv/bin/python examples/coding_agent.py /path/to/model \
-  --resume-workspace /tmp/warp-nn-agent-SESSION --prompt 'Continue the remaining work.'
+  --cwd /path/to/repository -c -p 'Continue the remaining work.'
 ```
 
-Use `/resume` to reopen a saved conversation as well. Command logs and completed
-job status survive restart; running processes do not. One session cannot be opened
-by two agents simultaneously. Regenerate the review files after an interrupted run:
+Use `-r` to choose a retained workspace or `--resume-workspace DIRECTORY` to
+open it by path. Startup resumes the most recent terminal conversation in that
+workspace. Within the terminal, `/new` starts a fresh conversation, `/resume`
+selects a prior conversation in the same workspace, `/session` shows the
+workspace and model, and `/diff` writes a review. Tab completes slash commands
+where Python provides readline. The agent loads the repository's original
+`AGENTS.md` at startup if present.
+
+Command logs and completed job status survive restart. The harness records
+interrupted tool calls without replaying them. One session cannot be opened by two
+agents simultaneously. Regenerate the review files after an interrupted run:
 
 ```bash
 .venv/bin/python -m warp_nn.runtime.services.workspace_session /tmp/warp-nn-agent-SESSION
 ```
 
-Session directories are deliberately retained until you delete them, subject to
-your system's temporary-directory cleanup policy.
+New session directories are retained under the application state directory until
+you delete them. Old temporary sessions still open by explicit path.
+
+## Desktop coding
+
+Open **Qwen4 Desktop Coding Agent** from `launchers/` or run
+`python examples/qwen_gui.py /path/to/model --trusted-folder /path/to/repository`.
+On Windows the desktop coding launcher runs the sandbox in WSL and opens a
+browser window. Native Windows and Linux can both run Desktop Chat.
+
+Desktop coding uses the same workspace lock, tools, command logs, and review
+files as the terminal. Use **Review changes** to get the patch path and **Stop**
+or Escape to interrupt a turn. Desktop conversations are saved in the browser
+under their workspace. To reopen the desktop conversation, use the same browser
+profile and server port with `--resume-workspace DIRECTORY`.
 
 ## Tools and longer tasks
 

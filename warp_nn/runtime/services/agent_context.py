@@ -7,6 +7,59 @@ from __future__ import annotations
 
 import json
 
+from warp_nn.runtime.services.workspace_files import WorkspaceFiles
+
+
+def coding_system_prompt(
+    system=None,
+    *,
+    workspace=None,
+    open_images=False,
+    directory_prompt=False,
+    read_only=(),
+):
+    """Build the same workspace and tool instructions for both clients."""
+    parts = [
+        system
+        if system is not None
+        else (
+            "You are a local coding agent. Use tools when a request requires inspecting or changing "
+            "the workspace. For coding tasks, write the files, run checks, and fix errors before finishing. "
+            "Use workspace-relative paths. The shell has no network or graphical display. "
+            "Use search and bounded reads to explore. Long commands return job IDs; poll them before "
+            "declaring success. Record progress during long tasks. Finish with changes and validation."
+        )
+    ]
+    if workspace:
+        parts.append(
+            "Work is in a disposable copy. Git metadata, common credential files and dependency "
+            "directories are excluded. Do not recreate credentials or hooks."
+        )
+        try:
+            data = WorkspaceFiles(workspace.baseline).read_bytes("AGENTS.md")
+        except FileNotFoundError:
+            pass
+        else:
+            if len(data) > 64 * 1024:
+                raise ValueError("AGENTS.md exceeds the 64 KiB instruction limit")
+            parts.append(
+                "Project instructions from AGENTS.md:\n" + data.decode("utf-8")
+            )
+    if open_images:
+        parts.append("Use open_image to inspect workspace PNG files.")
+    if directory_prompt:
+        parts.append(
+            "If the user asks you to inspect an external folder, call request_directory to show "
+            "the user an approval dialog. If approved, use read-only tools with absolute paths. "
+            "Respect a denial."
+        )
+    if read_only:
+        parts.append(
+            "Read-only dependency paths available to commands: "
+            + ", ".join(map(str, read_only))
+        )
+    return "\n\n".join(parts)
+
 
 def compact_messages(messages, encode, max_tokens, checkpoint=""):
     """Retain user instructions and recent complete tool exchanges.

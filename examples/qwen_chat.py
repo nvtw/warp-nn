@@ -35,9 +35,8 @@ mode's extra instruction unless explicitly requested.
 """
 
 import argparse
-import atexit
 import codecs
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import json
 import os
 import shlex
@@ -45,6 +44,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 
@@ -60,6 +60,7 @@ from warp_nn.runtime.chat import (
     is_eos_token,
     TokenGeneration,
     ReasoningStream,
+    repair_interrupted_tool_calls,
     split_tool_prefix,
 )
 from warp_nn.runtime.autoregressive import PromptCancelled
@@ -374,13 +375,95 @@ def _portable_history(document):
     messages = document["messages"]
     for message in messages:
         message.pop("_raw_token_ids", None)
+    repair_interrupted_tool_calls(messages)
     return messages
+
+
+def _continue_history(document, system):
+    messages = [
+        message
+        for message in _portable_history(document)
+        if message["role"] != "system"
+    ]
+    return (
+        messages
+        if system is None
+        else [{"role": "system", "content": system}, *messages]
+    )
+
+
+def _save_partial_reply(messages, message, prefix):
+    message.pop("_raw_token_ids", None)
+    if message["content"].removeprefix(prefix) or message.get("reasoning_content"):
+        messages.append(message)
+
+
+def _resume_workspace(paths):
+    for index, path in enumerate(paths[:20], 1):
+        print(f"  {index:2}. {path.name}")
+    try:
+        selected = input("Resume workspace number (blank to cancel): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if (
+        selected.isdecimal()
+        and len(selected) <= 2
+        and 1 <= int(selected) <= min(20, len(paths))
+    ):
+        return paths[int(selected) - 1]
+    if selected:
+        print("Workspace number is outside the displayed list.")
+    return None
+
+
+def _review_workspace(workspace, *, show_changes=False):
+    try:
+        patch = workspace.review()
+        changes = workspace.directory / "changes.txt"
+        if show_changes:
+            print(changes.read_text(encoding="utf-8"))
+        print(f"Review changes in {patch} and {changes}.")
+    except (OSError, ValueError) as error:
+        print(f"[Could not review changes: {error}]")
+
+
+def _enable_command_completion(cleanup, *, multimodal, omni, coding):
+    if not sys.stdin.isatty():
+        return
+    try:
+        import readline
+    except ImportError:
+        return
+    commands = ["/new", "/resume", "/session", "/help", "/quit"]
+    if multimodal:
+        commands.extend(("/image", "/media", "/clear-media"))
+        if omni:
+            commands.extend(("/audio", "/video"))
+    if coding:
+        commands.append("/diff")
+
+    def complete(text, index):
+        matches = [command for command in commands if command.startswith(text)]
+        return (
+            matches[index]
+            if readline.get_begidx() == 0 and index < len(matches)
+            else None
+        )
+
+    cleanup.callback(readline.set_completer, readline.get_completer())
+    cleanup.callback(readline.set_completer_delims, readline.get_completer_delims())
+    readline.set_completer(complete)
+    readline.set_completer_delims(" \t\n")
+    readline.parse_and_bind(
+        "bind ^I rl_complete" if "libedit" in readline.__doc__ else "tab: complete"
+    )
 
 
 def _help(multimodal: bool, omni: bool, coding_tools: bool) -> None:
     print("Commands:")
-    print("  /clear              start a new chat (the current chat stays saved)")
+    print("  /new (/clear)       start a new chat (the current chat stays saved)")
     print("  /resume [NUMBER|ID] list or resume an automatically saved chat")
+    print("  /session            show the current conversation and model")
     if multimodal:
         print("  /image PATH [TEXT]  queue an image or ask about it immediately")
         if omni:
@@ -390,11 +473,17 @@ def _help(multimodal: bool, omni: bool, coding_tools: bool) -> None:
         print("  /clear-media        discard queued attachments")
     if coding_tools:
         print("  coding tools are requested naturally in the prompt")
+        print("  /diff               write review files for the current workspace")
     print("  /help               show this help")
     print("  /quit (/exit)       save and close the chat")
 
 
 def main(argv=None, *, coding_agent=False):
+    with ExitStack() as cleanup:
+        return _main(argv, coding_agent=coding_agent, cleanup=cleanup)
+
+
+def _main(argv, *, coding_agent, cleanup):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "model_dir",
@@ -403,7 +492,7 @@ def main(argv=None, *, coding_agent=False):
     )
     parser.add_argument("--system", help="Optional system message")
     parser.add_argument(
-        "--prompt", help="Run one request (including tool steps), then exit"
+        "-p", "--prompt", help="Run one request (including tool steps), then exit"
     )
     parser.add_argument(
         "--max-new-tokens",
@@ -474,6 +563,7 @@ def main(argv=None, *, coding_agent=False):
     )
     parser.add_argument(
         "--trusted-folder",
+        "--cwd",
         type=Path,
         default=None if coding_agent else Path.cwd(),
         required=False,
@@ -484,10 +574,25 @@ def main(argv=None, *, coding_agent=False):
         action="store_true",
         help="Allow shell commands without containment",
     )
-    parser.add_argument(
+    resume = parser.add_mutually_exclusive_group()
+    resume.add_argument(
         "--resume-workspace",
         type=Path,
         help="Resume a retained coding-agent session directory",
+    )
+    resume.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_workspace",
+        action="store_true",
+        help="Continue the latest coding workspace for this project",
+    )
+    resume.add_argument(
+        "-r",
+        "--resume",
+        dest="choose_workspace",
+        action="store_true",
+        help="Choose a retained coding workspace for this project",
     )
     parser.add_argument(
         "--workspace-exclude",
@@ -513,11 +618,23 @@ def main(argv=None, *, coding_agent=False):
     workspace_session = None
     if args.sandbox_memory_gib < 1 or args.sandbox_workspace_gib < 1:
         parser.error("sandbox memory and workspace budgets must be positive")
-    if args.resume_workspace and not args.coding_agent:
-        parser.error("--resume-workspace requires coding tools")
+    if (args.resume_workspace or args.continue_workspace or args.choose_workspace) and (
+        not args.coding_agent or args.unsafe_shell
+    ):
+        parser.error("workspace resumption requires sandboxed coding tools")
+    if args.choose_workspace and args.prompt is not None:
+        parser.error(
+            "--resume needs interactive input; use --continue or --resume-workspace with --prompt"
+        )
     if args.max_tool_rounds < 1:
         parser.error("--max-tool-rounds must be positive")
-    if coding_agent and args.trusted_folder is None and args.resume_workspace is None:
+    if (
+        coding_agent
+        and args.trusted_folder is None
+        and not (
+            args.resume_workspace or args.continue_workspace or args.choose_workspace
+        )
+    ):
         parser.error("provide --trusted-folder or --resume-workspace")
     if coding_agent and args.unsafe_shell:
         parser.error("the coding-agent example requires sandboxed execution")
@@ -535,33 +652,41 @@ def main(argv=None, *, coding_agent=False):
     except OSError as error:
         parser.error(str(error))
     if args.coding_agent:
-        args.trusted_folder = (
-            (args.trusted_folder or args.resume_workspace / "workspace")
-            .expanduser()
-            .resolve()
-        )
-        if not args.resume_workspace:
-            args.trusted_folder.mkdir(parents=True, exist_ok=True)
         if not args.unsafe_shell or args.resume_workspace:
             from warp_nn.runtime.services.workspace_session import WorkspaceSession
 
             try:
+                if args.continue_workspace or args.choose_workspace:
+                    paths = WorkspaceSession.recent(args.trusted_folder or Path.cwd())
+                    if not paths:
+                        parser.error("no retained coding workspaces for this project")
+                    args.resume_workspace = (
+                        paths[0]
+                        if args.continue_workspace
+                        else _resume_workspace(paths)
+                    )
+                    if args.resume_workspace is None:
+                        return
                 workspace_session = (
-                    WorkspaceSession(args.resume_workspace)
+                    WorkspaceSession(args.resume_workspace.expanduser())
                     if args.resume_workspace
                     else WorkspaceSession.create(
                         args.trusted_folder,
                         exclude=args.workspace_exclude,
                         max_bytes=args.sandbox_workspace_gib * 1024**3,
+                        parent=WorkspaceSession.state_directory(),
                     )
                 )
             except (OSError, ValueError) as error:
                 parser.error(str(error))
             args.trusted_folder = workspace_session.root
+            cleanup.callback(workspace_session.close)
             print(f"Disposable workspace: {workspace_session.root}")
             print(
                 f"Session retained in {workspace_session.directory}; original repository is unchanged."
             )
+        else:
+            args.trusted_folder = args.trusted_folder.expanduser().resolve()
     multimodal = args.multimodal or args.vision_path is not None
     processor = create_multimodal_processor(args.model_dir) if multimodal else None
     tokenizer = processor.tokenizer if processor else create_tokenizer(args.model_dir)
@@ -623,42 +748,28 @@ def main(argv=None, *, coding_agent=False):
         **runner_options,
     )
     system = args.system
-    if args.coding_agent and system is None:
-        system = (
-            "You are a coding agent. Use tools only when a request requires inspecting or changing the trusted "
-            "workspace. For coding tasks, write the requested files, run checks, and fix errors before finishing. "
-            "The shell has no network or graphical display. Give GUI programs a headless self-test for their logic; "
-            "do not try to connect to the host display. Use paths relative to the trusted folder. "
-            "Never use tools for conversation, general knowledge, translation, or creative writing. "
-            "For repository tasks, use search and numbered reads instead of reading whole trees. "
-            "Use save_progress to record constraints, discoveries, changed files, test results and next steps. "
-            "Long commands return job IDs: poll them and inspect retained logs before declaring success. "
-            "Do not recreate credentials or hooks. Finish with a concise account of changes and validation."
-        )
-    if workspace_session:
-        system = (
-            (system or "")
-            + " Work is in a disposable copy; Git metadata, common credential files and dependency directories are excluded."
-        )
-    if args.coding_agent and open_images:
-        system = (
-            system or ""
-        ) + " Use open_image to inspect the visual contents of workspace PNG files."
-    if args.coding_agent and args.sandbox_read_only:
-        system = (
-            (system or "")
-            + "\nRead-only dependency paths available to commands: "
-            + ", ".join(str(p.resolve()) for p in args.sandbox_read_only)
-        )
-    if directory_prompt is not None:
-        system = (
-            (system or "")
-            + " If a user asks you to read an external folder, use request_directory to show a desktop approval prompt. "
-            "After approval, use the folder's absolute path with list_files, read_file, search_files, or open_image. "
-            "If approval is declined, continue without that folder."
-        )
+    if args.coding_agent:
+        from warp_nn.runtime.services.agent_context import coding_system_prompt
+
+        try:
+            system = coding_system_prompt(
+                system,
+                workspace=workspace_session,
+                open_images=open_images,
+                directory_prompt=directory_prompt is not None,
+                read_only=args.sandbox_read_only,
+            )
+        except (OSError, ValueError) as error:
+            parser.error(f"could not load project instructions: {error}")
     messages = [] if system is None else [{"role": "system", "content": system}]
-    session_store = ChatSessionStore(args.model_dir, args.chat_dir)
+    chat_dir = args.chat_dir
+    if workspace_session:
+        chat_dir = (
+            chat_dir / workspace_session.directory.name
+            if chat_dir is not None
+            else workspace_session.directory / "chats"
+        )
+    session_store = ChatSessionStore(args.model_dir, chat_dir)
     session_id = session_store.new_id()
     save_warning = None
 
@@ -675,7 +786,6 @@ def main(argv=None, *, coding_agent=False):
         save_warning = None
         return path
 
-    atexit.register(save_session)
     pending_media = []
     cached_ids = []
     cached_media_count = 0
@@ -703,8 +813,29 @@ def main(argv=None, *, coding_agent=False):
         if args.coding_agent
         else None
     )
+    if workspace_session:
+        cleanup.callback(_review_workspace, workspace_session)
+    cleanup.callback(save_session)
+    if coding_tools:
+        cleanup.callback(coding_tools.close)
 
-    if args.resume_workspace and coding_tools and coding_tools.checkpoint:
+    recent = []
+    if args.resume_workspace:
+        recent = session_store.list_sessions()
+        if recent:
+            session_id = str(recent[0]["id"])
+            messages = _continue_history(session_store.load(session_id), system)
+            print(f"Resumed: {recent[0].get('title') or session_id}")
+        try:
+            workspace_session.mark_used()
+        except OSError as error:
+            print(f"[Could not update workspace recency: {error}]")
+    if (
+        args.resume_workspace
+        and coding_tools
+        and coding_tools.checkpoint
+        and not recent
+    ):
         messages.append(
             {
                 "role": "user",
@@ -715,7 +846,7 @@ def main(argv=None, *, coding_agent=False):
         )
 
     print(
-        "Enter /clear for a new conversation, /resume to reopen one, or /exit to quit."
+        "Enter /new for a fresh conversation, /resume to reopen one, or /help for commands."
     )
     print(f"Chats are saved automatically in {session_store.directory}.")
     print(
@@ -751,6 +882,13 @@ def main(argv=None, *, coding_agent=False):
                 "Sandboxed shell unavailable on this host; command execution is disabled."
             )
     prompts = iter([args.prompt]) if args.prompt is not None else None
+    if prompts is None:
+        _enable_command_completion(
+            cleanup,
+            multimodal=processor is not None,
+            omni=hasattr(processor, "audio_config"),
+            coding=workspace_session is not None,
+        )
     while True:
         try:
             prompt = (next(prompts) if prompts is not None else input("You: ")).strip()
@@ -773,7 +911,11 @@ def main(argv=None, *, coding_agent=False):
             document = _resume_session(session_store, prompt)
             if document is None:
                 continue
-            messages = _portable_history(document)
+            messages = (
+                _continue_history(document, system)
+                if workspace_session
+                else _portable_history(document)
+            )
             session_id = str(document["id"])
             pending_media.clear()
             cached_ids.clear()
@@ -787,7 +929,15 @@ def main(argv=None, *, coding_agent=False):
                     f"it will continue with {Path(session_store.model).name}."
                 )
             continue
-        if prompt == "/clear":
+        if prompt == "/session":
+            print(f"Chat: {session_id} · Model: {Path(session_store.model).name}")
+            if workspace_session:
+                print(f"Workspace: {workspace_session.directory}")
+            continue
+        if prompt == "/diff" and workspace_session:
+            _review_workspace(workspace_session, show_changes=True)
+            continue
+        if prompt in ("/clear", "/new"):
             save_session()
             session_id = session_store.new_id()
             messages = [] if system is None else [{"role": "system", "content": system}]
@@ -980,6 +1130,10 @@ def main(argv=None, *, coding_agent=False):
                     chat_encoder.extend_raw(generated)
                 print()
                 if cancel.cancelled.is_set():
+                    _save_partial_reply(
+                        messages, message, tokenizer.generation_prefix(thinking)
+                    )
+                    save_session()
                     cached_ids.clear()
                     chat_encoder.reset()
                     print("[Cancelled.]")
@@ -998,14 +1152,18 @@ def main(argv=None, *, coding_agent=False):
                         f"[Stopped at the {generation_limit}-token limit; increase {limit_option} or use /clear.]"
                     )
                 if not completed:
+                    _save_partial_reply(
+                        messages, message, tokenizer.generation_prefix(thinking)
+                    )
+                    save_session()
                     break
                 if not calls:
                     messages.append(message)
                     save_session()
                     break
                 tool_calls = []
-                for index, call in enumerate(calls):
-                    call_id = f"call_{tool_round}_{index}"
+                for call in calls:
+                    call_id = f"call_{uuid4().hex}"
                     arguments = json.dumps(
                         call["arguments"], ensure_ascii=False, separators=(",", ":")
                     )
@@ -1016,7 +1174,6 @@ def main(argv=None, *, coding_agent=False):
                             "function": {"name": call["name"], "arguments": arguments},
                         }
                     )
-                assistant_index = len(messages)
                 message["tool_calls"] = tool_calls
                 messages.append(message)
                 save_session()
@@ -1029,21 +1186,6 @@ def main(argv=None, *, coding_agent=False):
                         call["arguments"],
                         cancelled=cancel.cancelled.is_set,
                     )
-                    if cancel.cancelled.is_set():
-                        del messages[assistant_index:]
-                        content = message["content"].removeprefix(
-                            tokenizer.generation_prefix(thinking)
-                        )
-                        if content or message.get("reasoning_content"):
-                            message.pop("tool_calls", None)
-                            message.pop("_raw_token_ids", None)
-                            messages.append(message)
-                        cached_ids.clear()
-                        cached_media_count = 0
-                        chat_encoder.reset()
-                        save_session()
-                        print("[Cancelled.]")
-                        break
                     if isinstance(result, OpenedImage):
                         text = f"Opened image {result.name!r}."
                         _show_tool_result(text)
@@ -1058,23 +1200,19 @@ def main(argv=None, *, coding_agent=False):
                         }
                     )
                     save_session()
+                    if cancel.cancelled.is_set():
+                        message.pop("_raw_token_ids", None)
+                        repair_interrupted_tool_calls(messages)
+                        cached_ids.clear()
+                        cached_media_count = 0
+                        chat_encoder.reset()
+                        save_session()
+                        print("[Cancelled.]")
+                        break
                 if cancel.cancelled.is_set():
                     break
                 if tool_round == args.max_tool_rounds - 1:
                     print(f"[Stopped after {args.max_tool_rounds} tool rounds.]")
-
-    if coding_tools:
-        coding_tools.close()
-    if workspace_session:
-        patch_path = workspace_session.review()
-        print(
-            f"Review changes in {patch_path} and {workspace_session.directory / 'changes.txt'}."
-        )
-        workspace_session.close()
-    saved_path = save_session()
-    atexit.unregister(save_session)
-    if saved_path is not None:
-        print(f"Saved chat {session_id} in {session_store.directory}.")
 
 
 if __name__ == "__main__":

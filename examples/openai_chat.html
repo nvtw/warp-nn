@@ -67,6 +67,8 @@ textarea::placeholder { color: var(--muted); }
 .control input { accent-color: var(--accent); }
 #send, #stop { margin-left: auto; border: 0; border-radius: 10px; padding: 6px 10px; min-width: 36px; height: 36px; display: grid; place-items: center; background: var(--accent); color: var(--background); font-weight: 640; }
 #send[hidden], #stop[hidden] { display: none; }
+#review[hidden] { display: none; }
+.tool-result { padding: 7px 11px; border: 1px solid var(--line); border-radius: 8px; }
 #status { width: min(100%, 730px); min-height: 18px; margin: 6px auto 0; color: var(--muted); font-size: 12px; }
 #attachments { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 10px; }
 #attachments button { font-size: 12px; border: 1px solid var(--line); background: var(--background); border-radius: 8px; padding: 4px 7px; }
@@ -86,7 +88,7 @@ textarea::placeholder { color: var(--muted); }
   <nav id="history" aria-label="Conversations"></nav>
 </aside>
 <section class="workspace" aria-label="Chat">
-  <header><span id="model">Connecting…</span><input id="key" type="password" placeholder="API key" aria-label="API key" autocomplete="off"></header>
+  <header><span id="model">Connecting…</span><button type="button" class="control" id="review" hidden>Review changes</button><input id="key" type="password" placeholder="API key" aria-label="API key" autocomplete="off"></header>
   <div id="scroll"><main id="chat" aria-label="Messages"></main></div>
   <footer>
     <form id="form" class="composer">
@@ -110,16 +112,26 @@ textarea::placeholder { color: var(--muted); }
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const storageKey = "warp-nn-chat-v1";
+const historyKey = "warp-nn-chat-v1";
+let historyScope = historyKey;
 let histories = [], current = null, model = "", controller = null, attachments = [];
 let preparingImages = null;
 const pendingFiles = [];
 let desktopTools = [];
-const suppliedKey = new URLSearchParams(location.hash.slice(1)).get("key");
+let desktopSystem = "";
+let codingWorkspace = false;
+const launch = new URLSearchParams(location.hash.slice(1));
+const suppliedKey = launch.get("key");
 let sessionKey = suppliedKey;
+let expectsCoding = launch.has("coding");
 try {
-  if (suppliedKey) sessionStorage.setItem("warp-nn-desktop-key", suppliedKey);
-  else sessionKey = sessionStorage.getItem("warp-nn-desktop-key");
+  if (suppliedKey) {
+    sessionStorage.setItem("warp-nn-desktop-key", suppliedKey);
+    sessionStorage.setItem("warp-nn-coding", expectsCoding ? "yes" : "no");
+  } else {
+    sessionKey = sessionStorage.getItem("warp-nn-desktop-key");
+    expectsCoding = sessionStorage.getItem("warp-nn-coding") === "yes";
+  }
 } catch {}
 if (sessionKey) {
   $("key").value = sessionKey;
@@ -131,12 +143,51 @@ function authHeaders() {
   return key ? {Authorization: "Bearer " + key} : {};
 }
 
-try { histories = JSON.parse(localStorage.getItem(storageKey) || "[]"); }
-catch { histories = []; }
-if (!Array.isArray(histories)) histories = [];
-function persist() {
-  try { localStorage.setItem(storageKey, JSON.stringify(histories)); }
-  catch { $("status").textContent = "Browser storage is full. This conversation is available in this window."; }
+const historyDatabase = new Promise((resolve, reject) => {
+  const request = indexedDB.open("warp-nn-chat", 1);
+  request.onupgradeneeded = () => {
+    request.result.createObjectStore("chats", {keyPath: ["scope", "id"]}).createIndex("scope", "scope");
+  };
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error);
+  request.onblocked = () => reject(Error("Conversation storage is blocked."));
+}).catch(() => null);
+async function loadHistory() {
+  const db = await historyDatabase;
+  if (db) {
+    const stored = await new Promise((resolve, reject) => {
+      const request = db.transaction("chats").objectStore("chats").index("scope").getAll(historyScope);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    if (stored.length) return stored.sort((a, b) => b.updated - a.updated);
+  }
+  let legacy = [];
+  try {
+    const stored = JSON.parse(localStorage.getItem(historyScope) || "[]");
+    if (Array.isArray(stored)) legacy = stored;
+  } catch {}
+  if (db) {
+    for (const entry of [...legacy].reverse()) await persist(entry);
+  }
+  return legacy;
+}
+async function persist(entry) {
+  entry.id ||= `${Date.now()}-${crypto.getRandomValues(new Uint32Array(2)).join("-")}`;
+  entry.updated = Date.now();
+  try {
+    const db = await historyDatabase;
+    if (!db) {
+      localStorage.setItem(historyScope, JSON.stringify(histories));
+      return;
+    }
+    await new Promise((resolve, reject) => {
+      const transaction = db.transaction("chats", "readwrite");
+      transaction.objectStore("chats").put({...entry, scope: historyScope});
+      transaction.oncomplete = resolve;
+      transaction.onabort = () => reject(transaction.error);
+    });
+  } catch { $("status").textContent = "Could not save this conversation. It is available in this window."; }
 }
 function inline(target, text) {
   for (const part of text.split(/(\*\*[^*\n]+\*\*|\x60[^\x60\n]+\x60)/g)) {
@@ -255,9 +306,22 @@ function render() {
     empty.append(heading);
     $("chat").append(empty);
   }
+  const toolNames = new Map();
   for (const message of messages) {
-    if (message.role !== "tool" && (message.content || !message.tool_calls))
+    if (message.role === "tool") {
+      if (codingWorkspace) {
+        const details = document.createElement("details");
+        const title = document.createElement("summary");
+        const result = document.createElement("pre");
+        details.className = "tool-result";
+        title.textContent = toolNames.get(message.tool_call_id) || "Tool result";
+        result.textContent = typeof message.content === "string" ? message.content : "Image opened";
+        details.append(title, result);
+        $("chat").append(details);
+      }
+    } else if (message.content || !message.tool_calls)
       messageView(message.role, message.content, message.reasoning_content);
+    for (const call of message.tool_calls || []) toolNames.set(call.id, call.function.name);
   }
   $("history").replaceChildren();
   for (const entry of histories) {
@@ -367,6 +431,7 @@ function busy(value) {
   $("stop").hidden = !value;
   $("clear").disabled = value;
   $("attach").disabled = value;
+  $("review").disabled = value;
   $("history").querySelectorAll("button").forEach(button => { button.disabled = value; });
 }
 $("clear").onclick = () => {
@@ -378,9 +443,14 @@ $("clear").onclick = () => {
   render();
   $("prompt").focus();
 };
-$("stop").onclick = () => controller?.abort();
+function stop() {
+  if (!controller) return;
+  if (desktopTools.length) void desktopRequest({action: "cancel"}).catch(() => {});
+  controller.abort();
+}
+$("stop").onclick = stop;
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !$("image-dialog").open) controller?.abort();
+  if (event.key === "Escape" && !$("image-dialog").open) stop();
 });
 $("image-dialog").onclick = event => {
   if (event.target === $("image-dialog")) $("image-dialog").close();
@@ -447,17 +517,28 @@ async function modelReply(messages, answer, reply, signal) {
   if (reply.reasoning_content) reply.reasoning_content = reply.reasoning_content.trim();
   return calls;
 }
-async function runTool(call, signal) {
-  const {name, arguments: raw} = call.function;
-  $("status").textContent = name === "request_directory" ? "Waiting for folder approval…" : "Reading files…";
+async function desktopRequest(body, signal) {
   const response = await fetch("/desktop/tools", {
     method: "POST", headers: {"Content-Type": "application/json", ...authHeaders()}, signal,
-    body: JSON.stringify({name, arguments: JSON.parse(raw)})
+    body: JSON.stringify(body)
   });
   const result = await response.json();
   if (!response.ok) throw Error(result.error?.message || "Tool request failed.");
-  return {role: "tool", tool_call_id: call.id, content: result.content};
+  return result.content;
 }
+async function runTool(call, signal) {
+  const {name, arguments: raw} = call.function;
+  $("status").textContent = name === "request_directory" ? "Waiting for folder approval…" : `Running ${name}…`;
+  let args;
+  try { args = JSON.parse(raw); }
+  catch { return {role: "tool", tool_call_id: call.id, content: "Error: invalid tool arguments. Retry with valid JSON."}; }
+  return {role: "tool", tool_call_id: call.id, content: await desktopRequest({name, arguments: args}, signal)};
+}
+$("review").onclick = async () => {
+  if (controller) return;
+  try { $("status").textContent = await desktopRequest({action: "review"}); }
+  catch (error) { $("status").textContent = error.message; }
+};
 $("form").onsubmit = async event => {
   event.preventDefault();
   if (preparingImages && !await preparingImages) return;
@@ -478,39 +559,52 @@ $("form").onsubmit = async event => {
   $("status").textContent = queued.length ? "Preparing image prompt…" : "Preparing prompt…";
   scrollToEnd();
   const steps = [];
+  let pending = [];
   let reply;
+  const turnStart = current.messages.length;
+  const interrupted = call => ({
+    role: "tool", tool_call_id: call.id,
+    content: "Interrupted before a result was recorded. Check workspace state before retrying."
+  });
   function saveTurn() {
-    current.messages.push(user, ...steps);
-    if (fresh) histories.unshift(current);
-    persist();
+    current.messages.splice(turnStart, Infinity, user, ...steps, ...pending.map(interrupted));
+    if (fresh && !histories.includes(current)) histories.unshift(current);
+    void persist(current);
   }
   try {
-    const system = {role: "system", content: desktopTools.length
+    const system = {role: "system", content: desktopSystem || (desktopTools.length
       ? "You are running locally in Warp-NN. When asked to read an external folder, call request_directory with the exact path to show the user a permission dialog. Ask through that tool automatically. After approval use list_files, read_file, or open_image as appropriate. On denial, report it and stop trying to access that folder."
-      : "You are an assistant running in Warp-NN. Do not describe yourself as a cloud service."};
+      : "You are an assistant running in Warp-NN. Do not describe yourself as a cloud service.")};
     const messages = [system, ...current.messages, user].map(message => ({
       ...message, content: Array.isArray(message.content) ? message.content.map(({name, ...part}) => part) : message.content
     }));
-    for (let round = 0; round < 12; round++) {
+    if (codingWorkspace) saveTurn();
+    const rounds = codingWorkspace ? 64 : 12;
+    for (let round = 0; round < rounds; round++) {
       reply = {role: "assistant", content: ""};
       const calls = await modelReply([...messages, ...steps], answer, reply, controller.signal);
       if (!calls.length) {
         steps.push(reply);
         break;
       }
-      if (round === 11) throw Error("Tool call limit reached.");
-      const results = [];
-      for (const call of calls) results.push(await runTool(call, controller.signal));
-      steps.push({...reply, content: reply.content || null, tool_calls: calls}, ...results);
+      if (round === rounds - 1) throw Error("Tool call limit reached.");
+      pending = calls.slice();
+      steps.push({...reply, content: reply.content || null, tool_calls: calls});
+      if (codingWorkspace) saveTurn();
       if (reply.content) answer = messageView("assistant");
       reply = null;
+      while (pending.length) {
+        steps.push(await runTool(pending[0], controller.signal));
+        pending.shift();
+        if (codingWorkspace) saveTurn();
+      }
     }
     $("status").textContent = "";
     saveTurn();
   } catch (error) {
-    if (controller.signal.aborted) {
+    if (codingWorkspace || steps.length || controller.signal.aborted) {
       if (reply?.content || reply?.reasoning_content) steps.push(reply);
-      $("status").textContent = "Stopped.";
+      $("status").textContent = controller.signal.aborted ? "Stopped." : error.message;
       saveTurn();
     } else {
       if (fresh) current = null;
@@ -531,13 +625,28 @@ const toolsReady = sessionKey
   ? fetch("/desktop/tools", {headers: authHeaders()}).then(response =>
     response.ok ? response.json() : null
   ).then(data => {
-    if (data?.tools) desktopTools = data.tools;
-  }).catch(() => {})
+    if (data?.tools) {
+      desktopTools = data.tools;
+      desktopSystem = data.system || "";
+      if (data.workspace) {
+        historyScope = `${historyKey}:${data.workspace}`;
+        codingWorkspace = true;
+        $("review").hidden = false;
+      }
+    }
+    if (expectsCoding && !codingWorkspace) throw Error("Could not open the coding workspace.");
+  }).catch(error => {
+    if (expectsCoding) throw error;
+  })
   : Promise.resolve();
 Promise.all([toolsReady, fetch("/v1/models").then(response => {
   if (!response.ok) throw Error("Could not connect to the model.");
   return response.json();
-})]).then(([, data]) => {
+})]).then(async ([, data]) => {
+  try { histories = await loadHistory(); }
+  catch { $("status").textContent = "Could not load saved conversations."; }
+  if (codingWorkspace && histories.length) current = histories[0];
+  render();
   model = data.data?.[0]?.id || "";
   if (!model) throw Error("The server returned no model.");
   $("model").textContent = model;

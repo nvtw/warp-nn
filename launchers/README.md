@@ -6,10 +6,11 @@
 | **Qwen4 Chat with Images** | Chat with `/image PATH QUESTION` |
 | **Qwen4 Coding Agent with Images** | A folder picker followed by chat that can inspect images, write files, and run sandboxed commands |
 | **Qwen4 Desktop Chat** | The shared browser chat in a desktop window, with image attachments |
+| **Qwen4 Desktop Coding Agent** | The desktop interface with sandboxed file edits, commands, and review patches |
 
 On Linux, run the executable `.sh` file, or open it from a file manager configured
 to execute shell scripts. On Windows, double-click the corresponding `.bat` file.
-The coding-agent batch file starts the Linux launcher through WSL, which needs
+Both coding-agent batch files start the Linux launcher through WSL, which needs
 CUDA, Warp-NN, and the [coding-agent sandbox dependencies](../docs/coding-agent.md).
 
 The launchers look for the official FP8 checkpoint at

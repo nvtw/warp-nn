@@ -554,6 +554,64 @@ def test_browser_page_and_key_enforcement():
         thread.join()
 
 
+def test_desktop_coding_tools_share_authenticated_workspace(tmp_path):
+    from urllib.error import HTTPError
+
+    import pytest
+
+    from examples.qwen_gui import DesktopTools
+    from warp_nn.runtime.services.coding_tools import CodingTools
+    from warp_nn.runtime.services.sandbox import is_sandbox_available
+    from warp_nn.runtime.services.workspace_session import WorkspaceSession
+
+    if not is_sandbox_available():
+        pytest.skip("requires the Linux coding sandbox")
+    source = tmp_path / "project"
+    source.mkdir()
+    workspace = WorkspaceSession.create(source, parent=tmp_path / "retained")
+    tools = CodingTools(workspace.root, state_dir=workspace.directory / "logs")
+    desktop = DesktopTools(tools, workspace=workspace, system="Project instructions")
+    server, thread, _ = _serve("Hi")
+    server.desktop_tools = desktop
+    server.api_key = "test-secret"
+    endpoint = f"http://127.0.0.1:{server.server_port}/desktop/tools"
+
+    def request(body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        with urlopen(
+            Request(
+                endpoint, data=data, headers={"Authorization": "Bearer test-secret"}
+            ),
+            timeout=10,
+        ) as response:
+            return json.load(response)
+
+    try:
+        with pytest.raises(HTTPError) as error:
+            urlopen(endpoint, timeout=5)
+        assert error.value.code == 401
+        assert request()["system"] == "Project instructions"
+        assert (
+            "Exit code: 0"
+            in request(
+                {
+                    "name": "run_command",
+                    "arguments": {"command": "printf 'hello\n' > note.txt"},
+                }
+            )["content"]
+        )
+        assert "Review patch:" in request({"action": "review"})["content"]
+        assert "A note.txt" in (workspace.directory / "changes.txt").read_text()
+        assert (workspace.root / "note.txt").read_text() == "hello\n"
+        assert not (source / "note.txt").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        desktop.close()
+        workspace.close()
+
+
 def test_connection_banner_has_browser_api_and_agent_details(capsys, monkeypatch):
     from types import SimpleNamespace
     from examples import openai_server

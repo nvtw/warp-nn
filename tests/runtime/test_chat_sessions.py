@@ -69,3 +69,17 @@ def test_chat_session_ids_are_unique_and_filename_safe():
     identifiers = {ChatSessionStore.new_id() for _ in range(20)}
     assert len(identifiers) == 20
     assert all(Path(identifier).name == identifier for identifier in identifiers)
+
+
+def test_resume_repairs_interrupted_calls_without_discarding_results():
+    messages = [
+        {"role": "assistant", "tool_calls": [{"id": "finished"}, {"id": "pending"}]},
+        {"role": "tool", "tool_call_id": "finished", "content": "File written."},
+        {"role": "user", "content": "Check the result."},
+    ]
+    history = _portable_history({"messages": messages})
+    assert history[1]["content"] == "File written."
+    assert history[2]["tool_call_id"] == "pending"
+    assert "Interrupted" in history[2]["content"]
+    assert history[3]["role"] == "user"
+    assert len(_portable_history({"messages": history})) == 4

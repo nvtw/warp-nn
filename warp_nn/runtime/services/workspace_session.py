@@ -18,9 +18,31 @@ import stat
 import tempfile
 
 from warp_nn.runtime.services.workspace_files import MAX_TEXT, SKIP, WorkspaceFiles
+from warp_nn.utils.paths import application_state_dir
 
 
 class WorkspaceSession:
+    @staticmethod
+    def state_directory():
+        return application_state_dir() / "workspaces"
+
+    @classmethod
+    def recent(cls, source):
+        """Find retained sessions for the selected repository, newest first."""
+        source = str(Path(source).expanduser().resolve())
+        matches = []
+        for metadata in cls.state_directory().glob("warp-nn-agent-*/session.json"):
+            try:
+                record = json.loads(metadata.read_text(encoding="utf-8"))
+                if (
+                    record.get("source") == source
+                    and (metadata.parent / "workspace").is_dir()
+                ):
+                    matches.append((metadata.stat().st_mtime_ns, metadata.parent))
+            except (OSError, ValueError, AttributeError):
+                continue
+        return [directory for _, directory in sorted(matches, reverse=True)]
+
     def __init__(self, directory):
         self.directory = Path(directory).resolve(strict=True)
         self.root = self.directory / "workspace"
@@ -44,15 +66,21 @@ class WorkspaceSession:
         self._lock.close()
         atexit.unregister(self.close)
 
+    def mark_used(self):
+        metadata = self.directory / "session.json"
+        if metadata.is_file():
+            os.utime(metadata, None)
+
     @classmethod
-    def create(cls, source, *, exclude=(), max_bytes=2 * 1024**3):
+    def create(cls, source, *, exclude=(), max_bytes=2 * 1024**3, parent=None):
         source = Path(source).resolve(strict=True)
         if not source.is_dir():
             raise ValueError("source must be a directory")
-        directory = Path(tempfile.mkdtemp(prefix="warp-nn-agent-"))
-        if directory.is_relative_to(source):
-            directory.rmdir()
+        parent = Path(parent or tempfile.gettempdir()).resolve()
+        if parent.is_relative_to(source):
             raise ValueError("source must not contain the temporary session directory")
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        directory = Path(tempfile.mkdtemp(prefix="warp-nn-agent-", dir=parent))
         baseline = directory / "baseline"
         baseline.mkdir()
         skipped = []
