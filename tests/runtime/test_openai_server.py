@@ -365,6 +365,59 @@ def test_decode_photo_data_urls(mime, image_format):
     assert np.all(pixels[..., 1:] < 10)
 
 
+def test_api_compacts_image_history_before_prefill(tmp_path):
+    class Processor:
+        def __init__(self):
+            self.calls = []
+
+        def encode_chat(self, messages, **kwargs):
+            self.calls.append(messages)
+            count = 1 + sum(
+                len(message["content"].split())
+                if isinstance(message["content"], str)
+                else 4 * len(message["content"])
+                for message in messages
+            )
+            return SimpleNamespace(token_ids=(7,) * count)
+
+    def image(color):
+        path = tmp_path / "part.png"
+        write_png_rgb8(path, np.array([[color]], dtype=np.uint8))
+        url = "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()
+        return {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": url}}],
+        }
+
+    runner = _CachingRunner()
+    runner.cache_capacity = 160
+    runner.prefill_multimodal = lambda prompt: runner.prefill(prompt.token_ids)
+    processor = Processor()
+    backend = ChatCompletions(
+        "warp-qwen",
+        runner,
+        _Tokenizer("A"),
+        max_new_tokens=20,
+        multimodal_processor=processor,
+    )
+    newest = image((0, 255, 0))
+    messages = [
+        image((255, 0, 0)),
+        *[
+            {"role": "assistant", "content": "old debug output " * 100}
+            for _ in range(6)
+        ],
+        newest,
+    ]
+    result = backend.complete(_chat(messages))
+    usage = result["usage"]
+    assert usage["warp_nn_compaction"]["prompt_tokens_before"] > runner.cache_capacity
+    assert usage["prompt_tokens"] < runner.cache_capacity
+    assert processor.calls[-1][-1]["content"][0]["image"][0, 0].tolist() == [0, 255, 0]
+    assert "Earlier attachment" in processor.calls[-1][0]["content"]
+    assert messages[-1] == newest and messages[0]["content"][0]["type"] == "image_url"
+
+
 def test_http_busy_requests_can_still_check_health():
     from urllib.error import HTTPError
 

@@ -60,7 +60,7 @@ queued messages. A background job that already returned its job ID can be
 inspected or cancelled through the job tools.
 
 `/session` shows the most recent prompt's context usage. Use `/compact` to archive
-and shorten a text-only conversation, or `/file PATH [QUESTION]` to include a
+and shorten the active context, or `/file PATH [QUESTION]` to include a
 bounded excerpt through the workspace file tools.
 
 Command logs and completed job status survive restart. The harness records
@@ -117,10 +117,13 @@ Use file tools to explore, exact edits for targeted changes, and Bash for checks
   Some linkers produce a non-executable output because unrestricted `chmod` is
   blocked. This tool supports regular artifacts up to 256 MiB.
 - `save_progress` records the model's task, constraints, discoveries, tests and
-  next steps. Context compaction archives the full old history and retains user
-  instructions, this checkpoint, a short activity record, and recent paired tool
-  calls/results. Large results are explicitly excerpted. If the retained
-  instructions cannot fit, the example stops rather than silently dropping them.
+  next steps. When the prompt approaches its context limit, the terminal and
+  desktop keep room for the next answer. They retain user text, the checkpoint,
+  recent tool exchanges, and current attachments in the active context. Large
+  results and older attachments stay in the saved history. The terminal prints
+  the archive path, and desktop keeps the original transcript in the sidebar.
+  If the retained prompt still exceeds the limit, reduce the current input or
+  use a larger context window.
 
 Displayed command output is limited to 48 KiB, but the command continues and up
 to 16 MiB is retained in its log. Further output is drained and discarded. Read

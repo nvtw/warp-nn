@@ -218,6 +218,69 @@ def test_compaction_preserves_instructions_and_complete_tool_pairs():
     assert compact_messages(messages, encode, 10) is None
 
 
+def test_compaction_keeps_current_images_and_user_message_order():
+    old = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Use this style."},
+            {"type": "image", "image": "old.png"},
+        ],
+    }
+    latest = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Compare this result."},
+            {"type": "image", "image": "latest.png"},
+        ],
+    }
+    messages = [
+        {"role": "system", "content": "Keep project instructions."},
+        old,
+        *[{"role": "assistant", "content": "log " * 1000} for _ in range(8)],
+        latest,
+    ]
+    candidate = compact_messages(messages, json.dumps, 3500)
+    assert candidate is not None
+    assert candidate[-1] == latest
+    assert candidate[0] == messages[0]
+    assert "Use this style." in candidate[1]["content"]
+    assert "old.png" not in json.dumps(candidate)
+    assert old["content"][-1]["image"] == "old.png"
+
+
+def test_compaction_preserves_successfully_saved_progress():
+    messages = [
+        {"role": "user", "content": "Start"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "saved",
+                    "function": {
+                        "name": "save_progress",
+                        "arguments": '{"summary": "Use pytest for verification."}',
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "saved",
+            "content": "Progress checkpoint saved.",
+        },
+        *[{"role": "assistant", "content": "long log " * 400} for _ in range(6)],
+        {"role": "user", "content": "Continue"},
+    ]
+    candidate = compact_messages(messages, json.dumps, 2500)
+    assert candidate is not None
+    assert candidate[-1] == messages[-1]
+    summary = next(
+        item["content"] for item in candidate if item.get("_agent_compaction")
+    )
+    assert "Use pytest for verification." in summary
+
+
 @pytest.mark.skipif(not is_sandbox_available(), reason="Landlock/seccomp unavailable")
 def test_isolated_file_worker_and_regex_search(tmp_path):
     tools = CodingTools(tmp_path)

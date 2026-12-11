@@ -30,6 +30,7 @@ from warp_nn.runtime.chat import (
     split_tool_prefix,
 )
 from warp_nn.runtime.formats.image import decode_photo_rgb8, decode_png_rgb8
+from warp_nn.runtime.services.agent_context import compact_messages, compaction_limit
 from warp_nn.runtime.services.batching import (
     BatchRequest,
     ContinuousBatchScheduler,
@@ -507,6 +508,7 @@ class ChatCompletions:
                     )
                 )
 
+        tokens_before_compaction = None
         with self.lock:
             self._cache_serial += 1
             cache_serial = self._cache_serial
@@ -550,6 +552,12 @@ class ChatCompletions:
                     "reasoning_effort": reasoning_effort,
                     "preserve_thinking": preserve_thinking,
                 }
+
+                def encode_media(items):
+                    return self.multimodal_processor.encode_chat(
+                        list(_decode_images(items)), **encoding_kwargs
+                    )
+
                 multimodal_prompt = None
                 if has_images:
                     prompt_ids = None
@@ -564,9 +572,7 @@ class ChatCompletions:
                             canonical_prefix, suffix, **encoding_kwargs
                         )
                     if prompt_ids is None or not can_append(prompt_ids):
-                        multimodal_prompt = self.multimodal_processor.encode_chat(
-                            list(_decode_images(messages)), **encoding_kwargs
-                        )
+                        multimodal_prompt = encode_media(messages)
                         prompt_ids = list(multimodal_prompt.token_ids)
                         if cacheable:
                             self._chat_encoder.remember_tokens(
@@ -580,6 +586,39 @@ class ChatCompletions:
                     prompt_ids = self._chat_encoder.encode_chat(
                         messages, **encoding_kwargs
                     )
+                capacity = self.runner.cache_capacity
+                limit = compaction_limit(capacity, max_tokens)
+                if len(prompt_ids) > limit:
+                    projected_media = None
+                    projected_ids = None
+
+                    def encode_projection(items):
+                        nonlocal projected_media, projected_ids
+                        projected_media = (
+                            encode_media(items)
+                            if any(isinstance(item["content"], list) for item in items)
+                            else None
+                        )
+                        projected_ids = list(
+                            projected_media.token_ids
+                            if projected_media is not None
+                            else self.tokenizer.encode_chat(items, **encoding_kwargs)
+                        )
+                        return projected_ids
+
+                    compacted = compact_messages(messages, encode_projection, limit)
+                    if compacted is None and len(prompt_ids) >= capacity:
+                        compacted = compact_messages(
+                            messages, encode_projection, capacity - 1
+                        )
+                    if compacted is not None:
+                        tokens_before_compaction = len(prompt_ids)
+                        prompt_ids, multimodal_prompt = projected_ids, projected_media
+                        has_images = multimodal_prompt is not None
+                        # Clients keep the original transcript. Its token prefix
+                        # cannot be used to extend this projected prompt.
+                        cacheable = False
+                        cached_prefix = []
             except (KeyError, TypeError, ValueError) as error:
                 raise APIError(str(error), param="messages") from error
             available = self.runner.cache_capacity - len(prompt_ids)
@@ -702,6 +741,10 @@ class ChatCompletions:
             "completion_tokens": len(generated),
             "total_tokens": len(prompt_ids) + len(generated),
         }
+        if tokens_before_compaction is not None:
+            usage["warp_nn_compaction"] = {
+                "prompt_tokens_before": tokens_before_compaction
+            }
         if emit is not None:
             if tool_calls:
                 stream_calls = [

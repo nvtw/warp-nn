@@ -183,6 +183,12 @@ waiting for inference. Excess requests receive HTTP 429 with `Retry-After: 1`.
 `GET /healthz` reports readiness after model loading. Use the `X-Request-ID`
 response header when correlating errors with server logs.
 
+Chat Completions compacts older history as the prompt approaches the context
+limit, including image conversations. The server leaves the full transcript
+with the client. When a request is compacted, usage includes
+`warp_nn_compaction.prompt_tokens_before`. Stream clients can request usage
+with `stream_options.include_usage`.
+
 The general server binds to loopback and has no API key by default. Both launchers
 serve the browser page and print connection details. The first request can compile
 Warp kernels before generation starts.

@@ -65,6 +65,7 @@ from warp_nn.runtime.chat import (
     split_tool_prefix,
 )
 from warp_nn.runtime.autoregressive import PromptCancelled
+from warp_nn.runtime.services.agent_context import compact_messages, compaction_limit
 from warp_nn.runtime.services.coding_tools import (
     CodingTools,
     OpenedImage,
@@ -527,7 +528,8 @@ def _enable_command_completion(cleanup, *, multimodal, omni, coding):
         if omni:
             commands.extend(("/audio", "/video"))
     if coding:
-        commands.extend(("/diff", "/compact", "/file"))
+        commands.extend(("/diff", "/file"))
+    commands.append("/compact")
 
     def complete(text, index):
         matches = [command for command in commands if command.startswith(text)]
@@ -551,6 +553,7 @@ def _help(multimodal: bool, omni: bool, coding_tools: bool) -> None:
     print("  /new (/clear)       start a new chat (the current chat stays saved)")
     print("  /resume [NUMBER|ID] list or resume an automatically saved chat")
     print("  /session            show the current conversation and model")
+    print("  /compact            archive and shorten active context")
     if multimodal:
         print("  /image PATH [TEXT]  queue an image or ask about it immediately")
         if omni:
@@ -561,7 +564,6 @@ def _help(multimodal: bool, omni: bool, coding_tools: bool) -> None:
     if coding_tools:
         print("  coding tools are requested naturally in the prompt")
         print("  /diff               write review files for the current workspace")
-        print("  /compact            archive and shorten a text-only context")
         print("  /file PATH [TEXT]   attach an excerpt from a workspace file")
         print("  While working: Enter steers, Alt+Enter or /queue TEXT follows up.")
     print("  /help               show this help")
@@ -1005,39 +1007,47 @@ def _main(argv, *, coding_agent, cleanup):
         "reasoning_effort": args.reasoning_effort,
     }
 
-    def compact_context(prompt_length=None):
-        nonlocal cached_media_count, last_context
-        if not any(message["role"] == "assistant" for message in messages) or any(
-            isinstance(message.get("content"), list) for message in messages
-        ):
-            return False
-        from warp_nn.runtime.services.agent_context import compact_messages
+    context_limit = compaction_limit(args.cache_capacity, args.max_new_tokens)
+
+    def compact_context(prompt_length=None, cancelled=None):
+        nonlocal cached_media_count, last_context, chat_encoder
+        trial_encoder = ChatEncodingCache(tokenizer)
+        prepared = None
 
         def encode(items):
-            return tokenizer.encode_chat(items, **encode_options)
+            nonlocal prepared
+            prepared = _prepare_chat_prompt(
+                processor, trial_encoder, items, encode_options, [], cancelled
+            )
+            return prepared[0]
 
         if prompt_length is None:
             prompt_length = len(encode(messages))
+        checkpoint = coding_tools.checkpoint if coding_tools else ""
         compacted = compact_messages(
-            messages,
-            encode,
-            min(int(args.cache_capacity * 0.45), prompt_length - 1),
-            coding_tools.checkpoint,
+            messages, encode, min(context_limit, prompt_length - 1), checkpoint
         )
+        if compacted is None and prompt_length >= args.cache_capacity:
+            compacted = compact_messages(
+                messages, encode, args.cache_capacity - 1, checkpoint
+            )
         if compacted is None:
-            return False
-        archive = coding_tools.state_dir / f"context-{time.time_ns()}.json"
+            return None
+        archive_dir = session_store.directory / "archives"
+        archive_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        archive = archive_dir / f"{session_id}-{time.time_ns()}.json"
         archive.write_text(
             json.dumps(messages, ensure_ascii=False, default=str), encoding="utf-8"
         )
+        archive.chmod(0o600)
         messages[:] = compacted
         cached_ids.clear()
         cached_media_count = 0
-        last_context = None
-        chat_encoder.reset()
+        last_context = len(prepared[0])
+        chat_encoder = trial_encoder
         save_session()
         print(f"[Context compacted; full history retained in {archive}.]")
-        return True
+        return prepared
 
     if prompts is None:
         _enable_command_completion(
@@ -1108,11 +1118,11 @@ def _main(argv, *, coding_agent, cleanup):
         if prompt == "/diff" and workspace_session:
             _review_workspace(workspace_session, show_changes=True)
             continue
-        if prompt == "/compact" and coding_tools:
+        if prompt == "/compact":
             try:
                 if not compact_context():
                     print(
-                        "This conversation has no compactable text context or its instructions exceed the budget."
+                        "There is no older exchange to compact, or the retained prompt exceeds the available context."
                     )
             except (OSError, ValueError) as error:
                 print(f"[Could not compact context: {error}]")
@@ -1220,19 +1230,18 @@ def _main(argv, *, coding_agent, cleanup):
                         cached_ids,
                         cancelled=cancel.cancelled.is_set,
                     )
+                    if len(token_ids) > context_limit:
+                        prepared = compact_context(
+                            len(token_ids), cancel.cancelled.is_set
+                        )
+                        if prepared is not None:
+                            token_ids, multimodal_prompt = prepared
                 except PromptCancelled:
                     cached_ids.clear()
                     cached_media_count = 0
                     chat_encoder.reset()
                     print("[Cancelled.]")
                     break
-                if (
-                    coding_tools
-                    and len(token_ids) > args.cache_capacity * 0.6
-                    and compact_context(len(token_ids))
-                ):
-                    token_ids = chat_encoder.encode_chat(messages, **encode_options)
-                    multimodal_prompt = None
                 last_context = len(token_ids)
                 if len(token_ids) >= args.cache_capacity:
                     if tool_round == 0:

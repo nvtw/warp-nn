@@ -505,17 +505,66 @@ $("prompt").addEventListener("keydown", event => {
     else $("form").requestSubmit();
   }
 });
-async function modelReply(messages, answer, reply, signal) {
-  const body = JSON.stringify({
+function imagePixelCount(part) {
+  const url = part.image_url?.url;
+  if (!url?.startsWith("data:image/png;base64,")) return 0;
+  try {
+    const header = Uint8Array.from(atob(url.slice(22, 54)), char => char.charCodeAt(0));
+    const view = new DataView(header.buffer);
+    return view.getUint32(16) * view.getUint32(20);
+  } catch { return 0; }
+}
+function chatRequest(messages) {
+  const payload = {
     model, messages, stream: true, enable_thinking: $("think").checked,
+    stream_options: {include_usage: true},
     ...(desktopTools.length ? {tools: desktopTools} : {})
+  };
+  let body = JSON.stringify(payload);
+  let size = new Blob([body]).size;
+  let count = 0, pixels = 0;
+  const images = [];
+  messages.forEach((message, index) => {
+    if (!Array.isArray(message.content)) return;
+    message.content.forEach((part, offset) => {
+      if (part.type !== "image_url") return;
+      const area = imagePixelCount(part);
+      pixels += area;
+      count++;
+      images.push({index, offset, area, part});
+    });
   });
-  if (new Blob([body]).size > 32 * 1024 * 1024) {
+  let protect = messages.length - 1;
+  while (protect > 0 && messages[protect - 1].role === "tool" && messages[protect].role === "tool") protect--;
+  const byteLimit = 32 * 1024 * 1024;
+  const replacements = new Map();
+  const placeholder = {type: "text", text: "[Earlier attachment kept in the chat.]"};
+  const placeholderSize = JSON.stringify(placeholder).length;
+  for (const {index, offset, area, part} of images) {
+    if ((size <= byteLimit && count <= 16 && pixels <= 33_554_432) || index >= protect) break;
+    if (!replacements.has(index)) replacements.set(index, [...messages[index].content]);
+    replacements.get(index)[offset] = placeholder;
+    count--;
+    pixels -= area;
+    size -= new Blob([JSON.stringify(part)]).size - placeholderSize;
+  }
+  if (replacements.size) {
+    payload.messages = messages.map((message, index) =>
+      replacements.has(index) ? {...message, content: replacements.get(index)} : message);
+    body = JSON.stringify(payload);
+    size = new Blob([body]).size;
+  }
+  if (size > byteLimit || count > 16 || pixels > 33_554_432) {
     throw Error("This chat is too large to send. Use fewer images or start a new chat.");
   }
+  return {body, compacted: replacements.size > 0};
+}
+async function modelReply(messages, answer, reply, signal) {
+  const request = chatRequest(messages);
+  let compacted = request.compacted;
   const response = await fetch("/v1/chat/completions", {
     method: "POST", headers: {"Content-Type": "application/json", ...authHeaders()}, signal,
-    body
+    body: request.body
   });
   if (!response.ok) {
     const error = await response.json();
@@ -541,6 +590,7 @@ async function modelReply(messages, answer, reply, signal) {
       if (payload === "[DONE]") { done = true; continue; }
       const event = JSON.parse(payload);
       if (event.error) throw Error(event.error.message || "Request failed.");
+      compacted ||= !!event.usage?.warp_nn_compaction;
       const delta = event.choices?.[0]?.delta;
       reply.content += delta?.content || "";
       if (delta?.reasoning_content) {
@@ -563,7 +613,7 @@ async function modelReply(messages, answer, reply, signal) {
   if (!done) throw Error("Connection ended before the response completed.");
   reply.content = reply.content.trim();
   if (reply.reasoning_content) reply.reasoning_content = reply.reasoning_content.trim();
-  return calls;
+  return {calls, compacted};
 }
 async function desktopRequest(body, signal) {
   const response = await fetch("/desktop/tools", {
@@ -627,6 +677,7 @@ async function runTurn(prompt, queued = []) {
   const steps = [];
   let pending = [];
   let reply;
+  let compacted = false;
   const turnStart = current.messages.length;
   const interrupted = (call, content) => ({
     role: "tool", tool_call_id: call.id,
@@ -650,7 +701,9 @@ async function runTurn(prompt, queued = []) {
     const rounds = codingWorkspace ? 64 : 12;
     for (let round = 0; round < rounds; round++) {
       reply = {role: "assistant", content: ""};
-      const calls = await modelReply([...messages, ...steps], answer, reply, controller.signal);
+      const result = await modelReply([...messages, ...steps], answer, reply, controller.signal);
+      const {calls} = result;
+      compacted ||= result.compacted;
       if (!calls.length) {
         steps.push(reply);
         break;
@@ -673,7 +726,7 @@ async function runTurn(prompt, queued = []) {
         break;
       }
     }
-    $("status").textContent = "";
+    $("status").textContent = compacted ? "Context compacted. Full conversation kept in chat." : "";
     saveTurn();
   } catch (error) {
     if (codingWorkspace || steps.length || controller.signal.aborted) {
