@@ -58,6 +58,10 @@ onnx = [
 media = [
   "av>=17,<19",
 ]
+# Optional JPEG and WebP uploads for the Chat Completions server.
+vision = [
+  "Pillow>=11.3",
+]
 tests = [
   "hypothesis",
   "onnx>=1.16.0",

@@ -1,5 +1,45 @@
 # OpenAI-compatible server and browser chat
 
+## Send your first request
+
+1. Open **Qwen4 OpenAI API Server** in [`launchers/`](../launchers/README.md) on the PC with the model.
+2. In your client, select **OpenAI Chat Completions** and use the printed **API base**, **Model ID**, and **API key**. The starter uses `http://127.0.0.1:8000/v1`. If the key is optional and your client requires one, use `local`.
+3. Try a short text message. For images, use **Attach image** in the browser or send an inline image through the API.
+
+This example uses the OpenAI Python SDK and one PNG. Add another image part to compare images in one request.
+
+```python
+import base64
+from pathlib import Path
+
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
+model = client.models.list().data[0].id
+encoded = base64.b64encode(Path("screenshot.png").read_bytes()).decode("ascii")
+result = client.chat.completions.create(
+    model=model,
+    messages=[{"role": "user", "content": [
+        {"type": "text", "text": "What does this screenshot show?"},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+    ]}],
+)
+print(result.choices[0].message.content)
+```
+
+### Image uploads
+
+Qwen4 accepts inline PNG with the default `--max-batch-size 1`. Install `warp-nn[vision]` in the server's
+Python environment for direct JPEG and WebP uploads. The browser composer
+accepts all three formats and converts attachments to PNG before sending.
+Use `data:image/jpeg;base64,...` or `data:image/webp;base64,...` for those
+formats. Download remote images in your client before submitting them.
+
+The limits are 16 images, 16,777,216 pixels per image, 33,554,432 image pixels
+across the request, and 32 MiB for the JSON body. Keep the encoded prompt and
+output within the model's context window. The model's image preprocessing
+determines the resolution used for inference.
+
 ## Qwen with DFlash: one command
 
 On this machine, the installed Qwen GGUF and cached DFlash assistant are discovered
@@ -79,8 +119,8 @@ verification. Its speed depends on how many draft tokens the target accepts.
 
 ## Browser chat
 
-Open the printed browser URL on this PC or another PC on the same network. Paste
-the printed API key into the key field and start chatting. The page is served by
+Open the printed browser URL. If the server uses a key, enter it in **Settings**.
+The **Think before answering** control is in the same menu. The page is served by
 the inference server itself: no separate web application, dependencies, account,
 CORS setup or browser extension is required. It supports streaming responses,
 collapsible thinking, conversation history, new chat and stop. The browser saves
@@ -137,6 +177,11 @@ active inference request at a time; additional requests wait. Without DFlash,
 `--max-batch-size 1|2|4|8` enables adaptive native continuous batching. Larger
 limits reserve more per-request state. DFlash plus multi-request batching is
 rejected explicitly instead of silently disabling acceleration.
+
+`--max-inflight` bounds admitted Chat Completions requests, including requests
+waiting for inference. Excess requests receive HTTP 429 with `Retry-After: 1`.
+`GET /healthz` reports readiness after model loading. Use the `X-Request-ID`
+response header when correlating errors with server logs.
 
 The general server binds to loopback and has no API key by default. Both launchers
 serve the browser page and print connection details. The first request can compile

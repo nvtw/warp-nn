@@ -31,7 +31,15 @@ aside { display: flex; flex-direction: column; padding: 20px 14px; background: v
 .workspace { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0,1fr) auto; }
 header { min-height: 57px; display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 10px 24px; border-bottom: 1px solid var(--line); }
 #model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
-#key { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 5px 9px; width: min(160px, 35%); font-size: 12px; }
+#settings { position: relative; margin: 0; margin-left: auto; }
+#settings summary { padding: 5px 9px; border-radius: 8px; }
+#settings summary:hover { background: var(--surface); }
+.settings-panel { position: absolute; z-index: 2; top: calc(100% + 6px); right: 0; min-width: 200px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: 0 8px 20px #0005; }
+.settings-panel label { display: flex; align-items: center; gap: 7px; }
+.settings-panel [hidden] { display: none; }
+.settings-panel label + label { margin-top: 10px; }
+#key { width: 100%; background: var(--sidebar); border: 1px solid var(--line); border-radius: 7px; padding: 4px 7px; font-size: 13px; }
+#mode { color: var(--muted); font-size: 13px; white-space: nowrap; }
 #scroll, #history, pre { scrollbar-width: thin; scrollbar-color: #555 transparent; }
 #scroll { overflow-y: auto; }
 #chat { width: min(100%, 780px); margin: auto; padding: 24px 27px; }
@@ -68,7 +76,8 @@ textarea::placeholder { color: var(--muted); }
 #send, #stop { margin-left: auto; border: 0; border-radius: 10px; padding: 6px 10px; min-width: 36px; height: 36px; display: grid; place-items: center; background: var(--accent); color: var(--background); font-weight: 640; }
 #send[hidden], #stop[hidden] { display: none; }
 #review[hidden] { display: none; }
-#direct-mode { color: #ffd28b; font-size: 13px; }
+#attach[hidden] { display: none; }
+#mode[data-direct] { color: #ffd28b; }
 .tool-result { padding: 7px 11px; border: 1px solid var(--line); border-radius: 8px; }
 #status { width: min(100%, 730px); min-height: 18px; margin: 6px auto 0; color: var(--muted); font-size: 12px; }
 #queued-input { width: min(100%, 730px); margin: 6px auto 0; color: var(--muted); font-size: 12px; }
@@ -90,7 +99,18 @@ textarea::placeholder { color: var(--muted); }
   <nav id="history" aria-label="Conversations"></nav>
 </aside>
 <section class="workspace" aria-label="Chat">
-  <header><span id="model">Connecting…</span><strong id="direct-mode" hidden>Direct account access</strong><button type="button" class="control" id="review" hidden>Review changes</button><input id="key" type="password" placeholder="API key" aria-label="API key" autocomplete="off"></header>
+  <header>
+    <span id="model">Connecting…</span>
+    <strong id="mode" hidden></strong>
+    <button type="button" class="control" id="review" hidden>Review changes</button>
+    <details id="settings">
+      <summary>Settings</summary>
+      <div class="settings-panel">
+        <label><input id="think" type="checkbox">Think before answering</label>
+        <label id="key-setting">API key <input id="key" type="password" autocomplete="off"></label>
+      </div>
+    </details>
+  </header>
   <div id="scroll"><main id="chat" aria-label="Messages"></main></div>
   <footer>
     <form id="form" class="composer">
@@ -98,8 +118,7 @@ textarea::placeholder { color: var(--muted); }
       <div id="attachments"></div>
       <div class="controls">
         <input id="file" type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" multiple hidden>
-        <button type="button" class="control" id="attach"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 13l7-7a4 4 0 0 1 6 6l-9 9a3 3 0 0 1-4-4l8-8"/></svg>Attach image</button>
-        <label class="control"><input id="think" type="checkbox">Think</label>
+        <button type="button" class="control" id="attach" title="Choose or drop up to four images"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 13l7-7a4 4 0 0 1 6 6l-9 9a3 3 0 0 1-4-4l8-8"/></svg>Attach image</button>
         <button id="send" aria-label="Send"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
         <button id="stop" type="button" hidden>Stop</button>
       </div>
@@ -123,6 +142,7 @@ const pendingFiles = [];
 let desktopTools = [];
 let desktopSystem = "";
 let codingWorkspace = false;
+let supportsImages = true;
 const steering = [], followups = [];
 let stopTools = null;
 const launch = new URLSearchParams(location.hash.slice(1));
@@ -140,7 +160,7 @@ try {
 } catch {}
 if (sessionKey) {
   $("key").value = sessionKey;
-  $("key").hidden = true;
+  $("key-setting").hidden = true;
   history.replaceState(null, "", location.pathname + location.search);
 }
 function authHeaders() {
@@ -385,6 +405,10 @@ async function prepareImage(file) {
 }
 async function attachFiles(files) {
   if (controller) return;
+  if (!supportsImages) {
+    $("status").textContent = "This model accepts text only. Open Qwen4 Desktop Chat to use images.";
+    return;
+  }
   pendingFiles.push(...files);
   if (preparingImages) return;
   $("clear").disabled = $("attach").disabled = true;
@@ -407,7 +431,6 @@ async function attachFiles(files) {
     }
     renderAttachments();
     $("status").textContent = skipped.join(" ");
-    return skipped.length === 0;
   })();
   await preparingImages;
   preparingImages = null;
@@ -440,6 +463,7 @@ function busy(value) {
   $("clear").disabled = value;
   $("attach").disabled = value;
   $("review").disabled = value;
+  $("think").disabled = $("key").disabled = value;
   $("history").querySelectorAll("button").forEach(button => { button.disabled = value; });
 }
 function showQueuedInput() {
@@ -495,6 +519,10 @@ async function modelReply(messages, answer, reply, signal) {
   });
   if (!response.ok) {
     const error = await response.json();
+    if (response.status === 401 && !sessionKey) {
+      $("settings").open = true;
+      throw Error("Enter the server’s API key in Settings.");
+    }
     throw Error(error.error?.message || response.statusText);
   }
   const reader = response.body.getReader();
@@ -564,7 +592,7 @@ $("form").onsubmit = async event => {
   await submitPrompt(false);
 };
 async function submitPrompt(followup) {
-  if (preparingImages && !await preparingImages) return;
+  if (preparingImages) await preparingImages;
   const prompt = $("prompt").value.trim();
   if (!prompt && !attachments.length) return;
   if (!model) { $("status").textContent = "Waiting for a model connection."; return; }
@@ -683,7 +711,11 @@ const toolsReady = sessionKey
         historyScope = `${historyKey}:${data.workspace}`;
         codingWorkspace = true;
         $("review").hidden = !data.review;
-        $("direct-mode").hidden = !data.direct;
+        const mode = $("mode");
+        mode.textContent = data.direct ? "Direct account access" : "Sandboxed copy";
+        mode.toggleAttribute("data-direct", !!data.direct);
+        mode.title = data.root || "";
+        mode.hidden = false;
       }
     }
     if (expectsCoding && !codingWorkspace) throw Error("Could not open the coding workspace.");
@@ -701,6 +733,8 @@ Promise.all([toolsReady, fetch("/v1/models").then(response => {
   render();
   model = data.data?.[0]?.id || "";
   if (!model) throw Error("The server returned no model.");
+  supportsImages = data.data[0].capabilities?.image_input !== false;
+  $("attach").hidden = !supportsImages;
   $("model").textContent = model;
   $("prompt").focus();
 }).catch(error => {

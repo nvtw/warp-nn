@@ -46,6 +46,7 @@ class DesktopTools:
             else self.direct_id,
             "direct": self.direct_id is not None,
             "review": self.workspace is not None,
+            "root": str(self.tools.root) if self.workspace or self.direct_id else None,
         }
 
     def close(self):

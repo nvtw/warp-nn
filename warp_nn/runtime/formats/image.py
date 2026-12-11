@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 import struct
 import zlib
 from pathlib import Path
@@ -128,6 +129,30 @@ def decode_png_rgb8(data: bytes, label="PNG", *, maximum_pixels=None) -> np.ndar
     if color in (0, 4):
         return np.repeat(pixels[..., :1], 3, axis=2)
     return pixels[..., :3].copy()
+
+
+def decode_photo_rgb8(
+    data: bytes, image_format: str, *, maximum_pixels: int
+) -> np.ndarray:
+    """Decode a bounded, single-frame JPEG or WebP with the optional decoder."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as error:
+        raise ValueError(
+            "JPEG and WebP require Pillow on the server; send PNG instead or install warp-nn[vision]"
+        ) from error
+
+    try:
+        with Image.open(BytesIO(data), formats=[image_format]) as image:
+            if min(image.size) < 1 or image.width * image.height > maximum_pixels:
+                raise ValueError("image exceeds the decoded pixel limit")
+            if getattr(image, "is_animated", False):
+                raise ValueError("animated images are unsupported")
+            return np.array(ImageOps.exif_transpose(image).convert("RGB"))
+    except Image.DecompressionBombError as error:
+        raise ValueError("image exceeds the decoded pixel limit") from error
+    except OSError as error:
+        raise ValueError(f"invalid {image_format} image") from error
 
 
 def load_rgb_image(path: str | Path) -> np.ndarray:

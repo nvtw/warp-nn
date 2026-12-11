@@ -5,6 +5,21 @@
 
 **[Documentation](https://nvidia.github.io/warp-nn/latest)** | [Changelog](https://github.com/NVIDIA/warp-nn/blob/main/CHANGELOG.md)
 
+## What should I launch?
+
+Open the matching starter from [`launchers/`](launchers/README.md) in this repository.
+The Qwen4 starters use your installed checkpoint.
+
+| I want to… | Linux | Windows |
+| --- | --- | --- |
+| Chat or drop images in a desktop window | [Desktop chat](launchers/Qwen4-Desktop-Chat.sh) | [Desktop chat](launchers/Qwen4-Desktop-Chat.bat) |
+| Chat with images in my terminal | [Terminal chat](launchers/Qwen4-Chat-with-Images.sh) | [Terminal chat](launchers/Qwen4-Chat-with-Images.bat) |
+| Let the agent edit files and run tests | [Desktop](launchers/Qwen4-Desktop-Coding-Agent.sh) · [Terminal](launchers/Qwen4-Coding-Agent-with-Images.sh) | [Desktop](launchers/Qwen4-Desktop-Coding-Agent-WSL.bat) · [Terminal](launchers/Qwen4-Coding-Agent-with-Images-WSL.bat) |
+| Connect Pi, Aider, or my own app | [Local API server](launchers/Qwen4-OpenAI-API-Server.sh) | [Local API server](launchers/Qwen4-OpenAI-API-Server.bat) |
+
+Coding starts in a sandboxed copy. The Windows coding starters use WSL.
+See the [coding controls](docs/coding-agent.md) or [first API request](examples/openai_server.md#send-your-first-request).
+
 Warp-NN is a Warp-native Python library for building and training neural networks for Physical AI workflows.
 It is designed for compact neural network components that run directly within Warp-based simulation,
 robotics, control, and differentiable computing pipelines.
@@ -23,15 +38,6 @@ Refer to the *Installation* section in docs for more details.
 ```bash
 pip install warp-nn
 ```
-
-## Local coding agents
-
-For Qwen with DFlash, a browser chat UI and local/LAN coding-client connections, run
-`examples/qwen_dflash_server.py`; see the [server instructions](examples/openai_server.md).
-
-For local Qwen/Muse chat with sandboxed file and script tools, see the
-[coding-agent example](docs/coding-agent.md). The Qwen repetition diagnosis and
-validation are documented in [the investigation notes](docs/qwen-loop-investigation.md).
 
 ## FLUX.2 Klein image generation
 

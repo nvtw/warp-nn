@@ -175,6 +175,12 @@ def main(argv=None, *, qwen_dflash=False, on_ready=None):
         default=2.0,
         help="Idle request coalescing window for continuous batching",
     )
+    parser.add_argument(
+        "--max-inflight",
+        type=int,
+        default=8,
+        help="Maximum Chat Completions requests admitted at once, including queued requests",
+    )
     parser.add_argument("--yarn", action="store_true")
     parser.add_argument("--yarn-factor", type=float)
     parser.add_argument(
@@ -201,6 +207,8 @@ def main(argv=None, *, qwen_dflash=False, on_ready=None):
         "--mtp", action="store_true", help="Use the checkpoint's embedded predictor"
     )
     args = parser.parse_args(argv)
+    if args.max_inflight < args.max_batch_size:
+        parser.error("--max-inflight must be at least --max-batch-size")
     if args.model_dir is None or not args.model_dir.is_dir():
         parser.error("provide an existing model directory")
     if qwen_dflash and args.dflash_path is None:
@@ -286,6 +294,7 @@ def main(argv=None, *, qwen_dflash=False, on_ready=None):
         backend,
         args.api_key,
         chat_html=Path(__file__).with_name("openai_chat.html").read_bytes(),
+        max_inflight=args.max_inflight,
     )
     _print_connection_info(server, model_id, args.host, args.api_key)
     print(

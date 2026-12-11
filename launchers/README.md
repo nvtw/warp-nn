@@ -1,17 +1,12 @@
-# Qwen4 console launchers
+# Qwen4 launchers
 
-| Mode | What opens |
-| --- | --- |
-| **Qwen4 Chat Only** | Text chat with quick replies |
-| **Qwen4 Chat with Images** | Chat with `/image PATH QUESTION` |
-| **Qwen4 Coding Agent with Images** | A folder picker followed by chat that can inspect images, write files, and run sandboxed commands |
-| **Qwen4 Desktop Chat** | The shared browser chat in a desktop window, with image attachments |
-| **Qwen4 Desktop Coding Agent** | The desktop interface with sandboxed file edits, commands, and review patches |
+Use the [task-to-starter table in the main README](../README.md#what-should-i-launch).
 
 On Linux, run the executable `.sh` file, or open it from a file manager configured
 to execute shell scripts. On Windows, double-click the corresponding `.bat` file.
 Both coding-agent batch files start the Linux launcher through WSL, which needs
 CUDA, Warp-NN, and the [coding-agent sandbox dependencies](../docs/coding-agent.md).
+For text-only terminal chat, open **Qwen4 Chat Only**.
 
 The launchers look for the official FP8 checkpoint at
 `~/Models/warp-nn/Qwen/Qwen4-35B-A3B-FP8`. Set `WARP_NN_QWEN4_MODEL` to use a

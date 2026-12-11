@@ -29,7 +29,7 @@ from warp_nn.runtime.chat import (
     split_reasoning,
     split_tool_prefix,
 )
-from warp_nn.runtime.formats.image import decode_png_rgb8
+from warp_nn.runtime.formats.image import decode_photo_rgb8, decode_png_rgb8
 from warp_nn.runtime.services.batching import (
     BatchRequest,
     ContinuousBatchScheduler,
@@ -46,6 +46,12 @@ class APIError(Exception):
         super().__init__(message)
         self.status = status
         self.param = param
+
+
+_IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
+_MAX_IMAGE_PIXELS = 16_777_216
+_MAX_REQUEST_IMAGE_PIXELS = 2 * _MAX_IMAGE_PIXELS
+_MAX_IMAGES = 16
 
 
 class _ScheduledRunner:
@@ -114,13 +120,27 @@ def _text_content(content: object, param: str) -> str | None:
 
 def _image_content(content, param):
     parts = []
-    for part in content:
+    for index, part in enumerate(content):
         if isinstance(part, Mapping) and part.get("type") == "image_url":
             image = part.get("image_url")
             url = image.get("url") if isinstance(image, Mapping) else None
-            prefix = "data:image/png;base64,"
-            if not isinstance(url, str) or not url.startswith(prefix):
-                raise APIError("image_url must contain a PNG data URL", param=param)
+            header, separator, _ = (
+                url.partition(",") if isinstance(url, str) else ("", "", "")
+            )
+            mime = header.removeprefix("data:").removesuffix(";base64")
+            if (
+                not separator
+                or mime not in _IMAGE_FORMATS
+                or header != f"data:{mime};base64"
+            ):
+                raise APIError(
+                    "Send image_url.url as an inline base64 PNG, JPEG, or WebP data URL.",
+                    param=f"{param}.{index}.image_url.url",
+                )
+            if image.get("detail", "auto") not in ("auto", "low", "high", "original"):
+                raise APIError(
+                    "Invalid image detail", param=f"{param}.{index}.image_url.detail"
+                )
             parts.append({"type": "image_url", "image_url": url})
         else:
             parts.append({"type": "text", "text": _text_content([part], param)})
@@ -128,23 +148,34 @@ def _image_content(content, param):
 
 
 def _decode_images(messages):
+    remaining = _MAX_REQUEST_IMAGE_PIXELS
     for index, message in enumerate(messages):
         content = message["content"]
         if not isinstance(content, list):
             yield message
             continue
         parts = []
-        for part in content:
+        for part_index, part in enumerate(content):
             if part["type"] == "text":
                 parts.append(part)
                 continue
             try:
-                encoded = part["image_url"].split(",", 1)[1]
+                header, encoded = part["image_url"].split(",", 1)
+                mime = header.removeprefix("data:").removesuffix(";base64")
                 data = base64.b64decode(encoded, validate=True)
-                pixels = decode_png_rgb8(data, maximum_pixels=16_777_216)
+                limit = min(_MAX_IMAGE_PIXELS, remaining)
+                pixels = (
+                    decode_png_rgb8(data, maximum_pixels=limit)
+                    if mime == "image/png"
+                    else decode_photo_rgb8(
+                        data, _IMAGE_FORMATS[mime], maximum_pixels=limit
+                    )
+                )
+                remaining -= pixels.shape[0] * pixels.shape[1]
             except (ValueError, struct.error, zlib.error) as error:
                 raise APIError(
-                    "Invalid PNG image", param=f"messages.{index}.content"
+                    f"Could not read image: {error}",
+                    param=f"messages.{index}.content.{part_index}.image_url.url",
                 ) from error
             parts.append({"type": "image", "image": pixels})
         yield {**message, "content": parts}
@@ -154,6 +185,7 @@ def _messages(value: object, *, allow_images=False) -> list[dict[str, object]]:
     if not isinstance(value, list) or not value:
         raise APIError("messages must be a non-empty array", param="messages")
     result = []
+    image_count = 0
     for index, message in enumerate(value):
         if not isinstance(message, Mapping) or message.get("role") not in (
             "system",
@@ -166,16 +198,25 @@ def _messages(value: object, *, allow_images=False) -> list[dict[str, object]]:
         item = dict(message)
         content = item.get("content")
         param = f"messages.{index}.content"
-        if (
-            allow_images
-            and item["role"] in ("user", "tool")
-            and isinstance(content, list)
-            and any(
-                isinstance(part, Mapping) and part.get("type") == "image_url"
-                for part in content
-            )
+        if isinstance(content, list) and any(
+            isinstance(part, Mapping) and part.get("type") == "image_url"
+            for part in content
         ):
+            if not allow_images:
+                raise APIError(
+                    "Image input requires a vision model with batching disabled.",
+                    param=param,
+                )
+            if item["role"] not in ("user", "tool"):
+                raise APIError(
+                    "Image input is supported in user and tool messages.", param=param
+                )
             item["content"] = _image_content(content, param)
+            image_count += sum(part["type"] == "image_url" for part in item["content"])
+            if image_count > _MAX_IMAGES:
+                raise APIError(
+                    f"Use at most {_MAX_IMAGES} images per request.", param=param
+                )
         else:
             item["content"] = _text_content(content, param)
         if item["content"] is None and item["role"] != "assistant":
@@ -334,8 +375,21 @@ class ChatCompletions:
         tools = request.get("tools")
         if tools is not None and not isinstance(tools, list):
             raise APIError("tools must be an array", param="tools")
-        if request.get("tool_choice") == "none":
+        tool_choice = request.get("tool_choice")
+        if tool_choice not in (None, "auto", "none"):
+            raise APIError(
+                "Supported tool choices are auto and none.", param="tool_choice"
+            )
+        if tool_choice == "none":
             tools = None
+        response_format = request.get("response_format")
+        if response_format is not None and (
+            not isinstance(response_format, Mapping)
+            or response_format.get("type") != "text"
+        ):
+            raise APIError(
+                "Only text response_format is supported.", param="response_format"
+            )
         template_kwargs = request.get("chat_template_kwargs") or {}
         if not isinstance(template_kwargs, Mapping):
             raise APIError(
@@ -754,11 +808,15 @@ class OpenAIHTTPServer(ThreadingHTTPServer):
         api_key: str | None = None,
         *,
         chat_html: bytes | None = None,
+        max_inflight: int = 8,
     ):
+        if max_inflight < 1:
+            raise ValueError("max_inflight must be positive")
         self.backend = backend
         self.api_key = api_key
         self.chat_html = chat_html
         self.desktop_tools = None
+        self.inference_slots = threading.BoundedSemaphore(max_inflight)
         super().__init__(address, OpenAIRequestHandler)
 
     def server_close(self):
@@ -769,12 +827,20 @@ class OpenAIHTTPServer(ThreadingHTTPServer):
 class OpenAIRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        self.request.settimeout(30)
+        super().setup()
+
     @property
     def _server(self) -> OpenAIHTTPServer:
         return self.server  # type: ignore[return-value]
 
     def do_GET(self):
-        if urlsplit(self.path).path == "/" and self._server.chat_html is not None:
+        self.request_id = uuid.uuid4().hex
+        path = urlsplit(self.path).path
+        if path == "/healthz":
+            self._json(200, {"status": "ready"})
+        elif path == "/" and self._server.chat_html is not None:
             body = self._server.chat_html
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -783,7 +849,7 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
-        elif urlsplit(self.path).path == "/v1/models":
+        elif path == "/v1/models":
             self._json(
                 200,
                 {
@@ -793,13 +859,19 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
                             "id": self._server.backend.model,
                             "object": "model",
                             "owned_by": "warp-nn",
+                            "capabilities": {
+                                "image_input": getattr(
+                                    self._server.backend, "multimodal_processor", None
+                                )
+                                is not None
+                                and getattr(self._server.backend, "max_batch_size", 1)
+                                == 1,
+                            },
                         }
                     ],
                 },
             )
-        elif (
-            urlsplit(self.path).path == "/desktop/tools" and self._server.desktop_tools
-        ):
+        elif path == "/desktop/tools" and self._server.desktop_tools:
             try:
                 self._authorize()
                 self._json(200, self._server.desktop_tools.describe())
@@ -809,6 +881,8 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
             self._error(APIError("Not found", status=404))
 
     def do_POST(self):
+        self.request_id = uuid.uuid4().hex
+        admitted = False
         close_after_request = self.close_connection
         # Early rejections can leave an unread body in the HTTP input stream.
         self.close_connection = True
@@ -818,12 +892,18 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
             if path != "/v1/chat/completions" and desktop is None:
                 raise APIError("Not found", status=404)
             self._authorize()
+            if desktop is None:
+                admitted = self._server.inference_slots.acquire(blocking=False)
+                if not admitted:
+                    raise APIError("Server is busy. Retry shortly.", status=429)
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError as error:
                 raise APIError("Invalid Content-Length header") from error
             limit = 32 if desktop is None else 8
-            if length <= 0 or length > limit * 1024 * 1024:
+            if length > limit * 1024 * 1024:
+                raise APIError(f"Request body exceeds {limit} MiB.", status=413)
+            if length <= 0:
                 raise APIError("Invalid request body size")
             body = self.rfile.read(length)
             if len(body) != length:
@@ -835,21 +915,28 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
                 raise APIError("Request body must be a JSON object")
             if desktop is not None:
                 self._json(200, {"content": desktop.execute(request)})
-            elif request.get("stream"):
-                self._stream(request)
             else:
-                self._json(200, self._server.backend.complete(request))
+                stream = request.get("stream", False)
+                if not isinstance(stream, bool):
+                    raise APIError("stream must be a boolean", param="stream")
+                if stream:
+                    self._stream(request)
+                else:
+                    self._json(200, self._server.backend.complete(request))
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._error(APIError("Request body must be valid JSON"))
         except APIError as error:
             if not getattr(self, "_stream_started", False):
                 self._error(error)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
         except Exception as error:
-            self.log_error("inference failed: %s", error)
+            self.log_error("request %s failed: %s", self.request_id, error)
             if not getattr(self, "_stream_started", False):
                 self._error(APIError("Inference failed", status=500))
+        finally:
+            if admitted:
+                self._server.inference_slots.release()
 
     def _authorize(self):
         if (
@@ -859,9 +946,16 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
             raise APIError("Invalid API key", status=401)
 
     def _stream(self, request: Mapping[str, object]):
-        stream_options = request.get("stream_options") or {}
+        stream_options = request.get("stream_options")
+        if stream_options is None:
+            stream_options = {}
         if not isinstance(stream_options, Mapping):
             raise APIError("stream_options must be an object", param="stream_options")
+        include_usage = stream_options.get("include_usage", False)
+        if not isinstance(include_usage, bool):
+            raise APIError(
+                "include_usage must be a boolean", param="stream_options.include_usage"
+            )
         started = False
 
         def emit(chunk):
@@ -883,7 +977,7 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         response = self._server.backend.complete(request, emit)
-        if stream_options.get("include_usage"):
+        if include_usage:
             usage = {**response, "object": "chat.completion.chunk", "choices": []}
             emit(
                 {
@@ -901,8 +995,15 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if self.close_connection:
             self.send_header("Connection", "close")
+        if status == 429:
+            self.send_header("Retry-After", "1")
         self.end_headers()
         self.wfile.write(body)
+
+    def end_headers(self):
+        if hasattr(self, "request_id"):
+            self.send_header("X-Request-ID", self.request_id)
+        super().end_headers()
 
     def _error(self, error: APIError):
         self._json(
@@ -918,4 +1019,6 @@ class OpenAIRequestHandler(BaseHTTPRequestHandler):
         )
 
     def log_message(self, format, *args):
-        print(f"{self.client_address[0]} - {format % args}")
+        request_id = getattr(self, "request_id", None)
+        suffix = f" [{request_id}]" if request_id else ""
+        print(f"{self.client_address[0]} - {format % args}{suffix}")

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
+from io import BytesIO
 import json
 import threading
 import time
@@ -10,6 +12,7 @@ from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
 import numpy as np
+import pytest
 
 from warp_nn.runtime import ChatCompletions, OpenAIHTTPServer, parse_qwen_tool_calls
 from warp_nn.runtime.formats.image import write_png_rgb8
@@ -301,6 +304,111 @@ def test_chat_completions_reuses_only_identical_image_history(tmp_path):
 
     assert runner.calls == [("prefill", [9]), ("append", [0, 7]), ("prefill", [9])]
     assert processor.colors == [(255, 0, 0), (0, 0, 255)]
+
+
+def test_decode_images_preserves_order_and_enforces_total_limit(tmp_path, monkeypatch):
+    from warp_nn.runtime.services import openai_server
+
+    def part(color):
+        path = tmp_path / "input.png"
+        write_png_rgb8(path, np.array([[color]], dtype=np.uint8))
+        url = "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()
+        return {"type": "image_url", "image_url": {"url": url}}
+
+    content = [
+        part((255, 0, 0)),
+        {"type": "text", "text": "Compare the colors."},
+        part((0, 255, 0)),
+    ]
+    messages = openai_server._messages(
+        [{"role": "user", "content": content}], allow_images=True
+    )
+    (decoded,) = openai_server._decode_images(messages)
+    red, text, green = decoded["content"]
+    assert red["image"][0, 0].tolist() == [255, 0, 0]
+    assert text == content[1]
+    assert green["image"][0, 0].tolist() == [0, 255, 0]
+    monkeypatch.setattr(openai_server, "_MAX_REQUEST_IMAGE_PIXELS", 1)
+    with pytest.raises(openai_server.APIError, match="dimensions") as error:
+        list(openai_server._decode_images(messages))
+    assert error.value.param == "messages.0.content.2.image_url.url"
+    monkeypatch.setattr(openai_server, "_MAX_IMAGES", 1)
+    with pytest.raises(openai_server.APIError, match="at most 1"):
+        openai_server._messages(
+            [{"role": "user", "content": content}], allow_images=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("mime", "image_format"), [("image/jpeg", "JPEG"), ("image/webp", "WEBP")]
+)
+def test_decode_photo_data_urls(mime, image_format):
+    image_module = pytest.importorskip("PIL.Image")
+    from warp_nn.runtime.services import openai_server
+
+    payload = BytesIO()
+    image_module.new("RGB", (12, 8), color="red").save(payload, format=image_format)
+    url = f"data:{mime};base64," + base64.b64encode(payload.getvalue()).decode()
+    messages = openai_server._messages(
+        [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": url}}],
+            }
+        ],
+        allow_images=True,
+    )
+    (decoded,) = openai_server._decode_images(messages)
+    pixels = decoded["content"][0]["image"]
+    assert pixels.shape == (8, 12, 3)
+    assert np.all(pixels[..., 0] > 245)
+    assert np.all(pixels[..., 1:] < 10)
+
+
+def test_http_busy_requests_can_still_check_health():
+    from urllib.error import HTTPError
+
+    started, release = threading.Event(), threading.Event()
+
+    class SlowBackend:
+        model = "test"
+
+        def complete(self, request):
+            started.set()
+            assert release.wait(5)
+            return {"done": True}
+
+        def close(self):
+            pass
+
+    server = OpenAIHTTPServer(("127.0.0.1", 0), SlowBackend(), max_inflight=1)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with ThreadPoolExecutor() as executor:
+            first = executor.submit(_request, server, {})
+            try:
+                assert started.wait(3)
+                with pytest.raises(HTTPError) as failure:
+                    _request(server, {})
+                assert failure.value.code == 429
+                assert failure.value.headers["Retry-After"] == "1"
+                with urlopen(
+                    f"http://127.0.0.1:{server.server_port}/healthz", timeout=5
+                ) as response:
+                    assert json.load(response) == {"status": "ready"}
+                    assert (
+                        response.headers["X-Request-ID"]
+                        != failure.value.headers["X-Request-ID"]
+                    )
+            finally:
+                release.set()
+            assert json.loads(first.result()[0]) == {"done": True}
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_chat_completions_serializes_incremental_encoder_with_runner():
